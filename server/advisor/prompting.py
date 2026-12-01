@@ -8,7 +8,7 @@ ADVICE_SCHEMA = """{
   "diagnosis": "<2-3 sentences: what the curves + taste feedback say went right/wrong>",
   "confidence": "low" | "medium" | "high",
   "actions": {
-    "grind": {"delta": <float, dial numbers, negative = finer, 0 if no change>,
+    "grind": {"delta": <float, dial numbers, signed target minus current, 0 if no change>,
               "target": <float, absolute dial number to set>},
     "dose_g": <float or null if unchanged>,
     "target_yield_g": <float or null if unchanged>,
@@ -36,6 +36,19 @@ ADVICE_SCHEMA = """{
   },
   "screen_summary": "<max 160 chars, imperative, what to do next shot, e.g. 'Grind 0.3 finer (to 5.1). Same dose. Sourness should drop.'>"
 }"""
+
+
+def comparison_feedback(answers: dict) -> str:
+    if answers.get("comparison_goal") and answers.get("comparison_observation") and answers.get("comparison_changes"):
+        if answers.get("comparison_fit") in ("low", "right", "high"):
+            return (f'For the goal "{answers["comparison_goal"]}", the barista rated this cup '
+                    f'"{answers["comparison_observation"]}" for their taste. Recorded changes: {answers["comparison_changes"]}.')
+        return (f'For the goal "{answers["comparison_goal"]}", the barista reported "{answers["comparison_observation"]}" '
+                f'compared with the previous shot from this bag. Recorded changes: {answers["comparison_changes"]}. '
+                'Use this observation to explain the next recommendation, even when the overall score is high. Judge multiple changes together.')
+    if answers.get("comparison_outcome") in ("better", "same", "worse") and answers.get("comparison_changes"):
+        return f"Compared with the previous cup: {answers['comparison_outcome']}. Recorded changes: {answers['comparison_changes']}."
+    return ""
 
 
 def _downsample(values: list, limit: int = MAX_CURVE_POINTS) -> list:
@@ -97,6 +110,7 @@ def normalize(payload: dict) -> dict:
             "roaster": bean_meta.get("brand"),
             "roast_date": bean_meta.get("roast_date"),
             "roast_level": bean_meta.get("roast_level"),
+            "bag_id": answers.get("crema_bag_id"),
             "notes": bean_meta.get("notes"),
         },
         "grinder": {
@@ -144,7 +158,7 @@ def history_lines(previous: list[dict]) -> str:
             f"dose={p.get('dose_g')}g yield={p.get('final_yield_g')}g "
             f"profile={p.get('profile', {}).get('title')!r} "
             f"taste={a.get('taste_balance')} body={a.get('body')} flow={a.get('flow_look')} "
-            f"enjoyment={a.get('enjoyment')}/5"
+            f"enjoyment={a.get('enjoyment')}/5 {comparison_feedback(a)}"
             + (f" | advice given: {adv.get('screen_summary')}" if adv.get("screen_summary") else "")
         )
     return "\n".join(lines) if lines else "(first recorded shot with this bean)"
@@ -155,6 +169,11 @@ def build_prompt(payload: dict, previous: list[dict]) -> str:
     grinder = payload.get("grinder", {})
     profile = payload.get("profile", {})
     answers = payload.get("answers", {})
+
+    comparison = comparison_feedback(answers)
+    note = answers.get("free_note") or "(none)"
+    if comparison and comparison in note:
+        note = note.replace(comparison, "", 1).strip() or "(none)"
 
     curves = {
         "elapsed_s": _downsample(payload.get("elapsed") or []),
@@ -168,7 +187,7 @@ def build_prompt(payload: dict, previous: list[dict]) -> str:
 Analyze this shot and tell the barista exactly what to change for the next one.
 
 ## Equipment
-Grinder: {grinder.get("model") or "unknown grinder"}, current setting {grinder.get("setting")}. Adjustments are in this grinder's own dial units; assume lower numbers = finer unless history suggests otherwise. A typical adjustment is 0.2-0.5 units; 1.0+ is aggressive. Always phrase grind advice in these dial units.
+Grinder: {grinder.get("model") or "unknown grinder"}, current setting {grinder.get("setting")}. {answers.get("crema_grinder_dial") or "Use signed dial units. Lower numbers are finer."}
 
 ## Bean
 {json.dumps(bean, indent=2)}
@@ -182,7 +201,8 @@ Curves (downsampled):
 
 ## Barista's taste feedback (the highest-signal data — weight it heavily)
 Taste: {answers.get("taste_balance")} | Body: {answers.get("body")} | Flow looked: {answers.get("flow_look")} | Finish/aftertaste: {answers.get("aftertaste")} | Enjoyment: {answers.get("enjoyment")}/5
-Note: {answers.get("free_note") or "(none)"}
+{comparison}
+Note: {note}
 Taste vocabulary: sour = under-extraction (grind finer / hotter). salty = also under-extraction (salts extract first; sweetness hasn't developed) — grind finer / hotter, and if it persists suspect very low-mineral or distilled water. balanced = on target. bitter = over-extraction (grind coarser / cooler). harsh = aggressive over-extraction or a too-high pressure spike (coarser, lower peak pressure, check the curve). Finish: clean = good; short = under-developed (often under-extraction); lingering = usually good unless unpleasant; dry/astringent = over-extraction or channeling (check puck prep first, then coarser).
 
 ## Recent shots with this bean (oldest first)
@@ -200,6 +220,8 @@ Taste vocabulary: sour = under-extraction (grind finer / hotter). salty = also u
 - Sour/fast/thin usually means grind finer; bitter/harsh/slow usually means grind coarser or lower temperature. Weigh the actual curves, not just heuristics.
 - If flow was uneven (spritzers/channeling), prioritize puck prep advice over grind changes and say so in the diagnosis.
 - Be decisive. The barista wants one clear instruction, not a menu. Everything you put in actions/profile is applied by a single Apply button, so only include changes you mean, and phrase the summary as what WILL happen ("try the gentle flow profile"), never as already done ("profile applied").
+
+If the barista reached their taste goal and reports no other issue, recommend repeating the recipe. Preserve that taste level.
 
 Respond with ONLY a valid JSON object in exactly this schema, no prose before or after and no markdown code fences. Keep every string value plain text with NO double-quote characters inside it (use plain words, not quoted phrases), so the JSON always parses:
 {ADVICE_SCHEMA}"""

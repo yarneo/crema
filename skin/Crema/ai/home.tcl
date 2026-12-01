@@ -80,12 +80,12 @@ namespace eval ::crema::pages::crema_home {
 			-fill [::theme muted] -anchor center -justify center \
 			-textvariable {[::crema::pages::crema_home::pill_text scale]}
 		dui add dbutton $page [expr {$rail ? 2080 : 2260}] 50 2440 150 -tags home_sleep -shape outline \
-			-outline [::theme card_outline] -arc_offset 50 -label "Sleep" \
+			-outline [::theme card_outline] -arc_offset 50 -label [::crema::tr "Sleep"] \
 			-label_pos {0.5 0.5} -label_font_size 15 -label_fill [::theme muted] \
 			-command { start_sleep }
 
 		# ---- bean block ----------------------------------------------
-		dui add dtext $page 120 196 -text "BEAN" -font_family "Mazzard Medium" \
+		dui add dtext $page 120 196 -text [::crema::tr "BEAN"] -font_family "Mazzard Medium" \
 			-font_size 15 -fill [::theme muted] -anchor w -tags {home_bean_eyebrow home_bean_tap}
 		dui add dtext $page 120 235 -text "" -tags {home_bean home_bean_tap} \
 			-font_family "Mazzard SemiBold" -font_size 30 -fill [::theme background_text] \
@@ -94,7 +94,7 @@ namespace eval ::crema::pages::crema_home {
 			-fill [::theme muted] -anchor nw -width 1280
 		dui add dtext $page 120 380 -text "" -tags {home_recipe home_bean_tap} -font_size 19 \
 			-fill [::theme button_text_dark] -anchor nw -width 900
-		dui add dtext $page [expr {120 + 2 * $MS}] 362 -text "PROFILE" -font_family "Mazzard Medium" \
+		dui add dtext $page [expr {120 + 2 * $MS}] 362 -text [::crema::tr "PROFILE"] -font_family "Mazzard Medium" \
 			-font_size 12 -fill [::theme muted] -anchor nw \
 			-tags {home_profile_eyebrow home_bean_tap}
 		dui add dtext $page [expr {120 + 2 * $MS}] 392 -text "" -tags {home_profile home_bean_tap} \
@@ -107,13 +107,13 @@ namespace eval ::crema::pages::crema_home {
 			-fill [::theme card_fill] -radius 24 -tags {home_dial_bg home_dial_tap}
 		dui add shape outline $page [expr {$R - 440}] 185 -bwidth 440 -bheight 260 \
 			-outline [::theme card_outline] -width 2 -arc_offset 24 -tags home_dial_frame
-		dui add dtext $page [expr {$R - 220}] 230 -text "GRIND" -font_family "Mazzard Medium" \
+		dui add dtext $page [expr {$R - 220}] 230 -text [::crema::tr "GRIND"] -font_family "Mazzard Medium" \
 			-font_size 15 -fill [::theme muted] -anchor center -justify center \
 			-tags {home_dial_eyebrow home_dial_tap}
 		dui add dtext $page [expr {$R - 220}] 320 -text "" -tags {home_grind home_dial_tap} \
 			-font_family "Mazzard Medium" -font_size 48 -fill [::theme accent] \
 			-anchor center -justify center
-		dui add dtext $page [expr {$R - 220}] 400 -text "finer  <     >  coarser" -font_size 12 \
+		dui add dtext $page [expr {$R - 220}] 400 -text "[::crema::tr finer]  <     >  [::crema::tr coarser]" -font_size 12 \
 			-fill [::theme muted] -anchor center -justify center \
 			-tags {home_dial_hint home_dial_tap}
 		dui add dbutton $page [expr {$R - 440}] 185 $R 445 -tags {home_dial_hit home_dial_tap} \
@@ -125,20 +125,20 @@ namespace eval ::crema::pages::crema_home {
 		# buttons occupying a fifth of the screen.
 		if {$rail} {
 			dui add dbutton $page 2080 185 2440 580 -tags home_espresso -shape round \
-				-radius 24 -fill [::theme accent] -label "Espresso" -label_pos {0.5 0.5} \
+				-radius 24 -fill [::theme accent] -label [::crema::tr "Espresso"] -label_pos {0.5 0.5} \
 				-label_font_family "Mazzard SemiBold" -label_font_size 30 \
 				-label_fill [::theme accent_text] \
 				-command { ghc_action_or_stop start_espresso }
 			dui add dbutton $page 2080 620 2440 870 -tags home_steam -shape round \
-				-radius 20 -fill [::theme button] -label "Steam" -label_pos {0.5 0.5} \
+				-radius 20 -fill [::theme button] -label [::crema::tr "Steam"] -label_pos {0.5 0.5} \
 				-label_font_size 24 -label_fill [::theme background_text] \
 				-command { ghc_action_or_stop start_steam }
 			dui add dbutton $page 2080 910 2440 1160 -tags home_water -shape round \
-				-radius 20 -fill [::theme button] -label "Water" -label_pos {0.5 0.5} \
+				-radius 20 -fill [::theme button] -label [::crema::tr "Water"] -label_pos {0.5 0.5} \
 				-label_font_size 24 -label_fill [::theme background_text] \
 				-command { ghc_action_or_stop start_water }
 			dui add dbutton $page 2080 1200 2440 1450 -tags home_flush -shape round \
-				-radius 20 -fill [::theme button] -label "Flush" -label_pos {0.5 0.5} \
+				-radius 20 -fill [::theme button] -label [::crema::tr "Flush"] -label_pos {0.5 0.5} \
 				-label_font_size 24 -label_fill [::theme background_text] \
 				-command { ghc_action_or_stop start_flush }
 		} else {
@@ -147,7 +147,7 @@ namespace eval ::crema::pages::crema_home {
 			# grind card's slot while something is running.
 			dui add dbutton $page [expr {$R - 440}] 185 $R 445 -tags home_stop \
 				-shape round -radius 24 -fill [::theme accent] \
-				-initial_state hidden -label "Stop" -label_pos {0.5 0.5} \
+				-initial_state hidden -label [::crema::tr "Stop"] -label_pos {0.5 0.5} \
 				-label_font_family "Mazzard SemiBold" -label_font_size 30 \
 				-label_fill [::theme accent_text] \
 				-command { ghc_action_or_stop start_espresso }
@@ -162,13 +162,13 @@ namespace eval ::crema::pages::crema_home {
 		foreach {proc_name label mx theme_key} $metrics {
 			set fill [::theme background_text]
 			if {$theme_key ne ""} { set fill [::theme $theme_key] }
-			dui add dtext $page $mx 495 -text $label -font_family "Mazzard Medium" \
+			dui add dtext $page $mx 495 -text [::crema::tr $label] -font_family "Mazzard Medium" \
 				-font_size 15 -fill [::theme muted] -anchor w
 			dui add variable $page $mx 525 -font_family "Mazzard Medium" \
 				-font_size 38 -fill $fill -anchor nw \
 				-textvariable "\[::crema::pages::crema_home::$proc_name\]"
 		}
-		dui add dtext $page [expr {120 + 4 * $MS}] 495 -text "PHASE" -font_family "Mazzard Medium" \
+		dui add dtext $page [expr {120 + 4 * $MS}] 495 -text [::crema::tr "PHASE"] -font_family "Mazzard Medium" \
 			-font_size 15 -fill [::theme muted] -anchor w
 		dui add variable $page [expr {120 + 4 * $MS}] 525 -font_family "Mazzard Medium" \
 			-font_size 24 -fill [::theme background_text] \
@@ -234,7 +234,7 @@ namespace eval ::crema::pages::crema_home {
 			[expr {200 + 2 * $LS}] [::theme accent]    "in cup · g"     [expr {250 + 2 * $LS}] \
 		] {
 			dui add shape round $page $sx 1264 -bwidth 32 -bheight 9 -radius 4 -fill $fill
-			dui add dtext $page $lx 1268 -text $label -font_size 14 \
+			dui add dtext $page $lx 1268 -text [::crema::tr $label] -font_size 14 \
 				-fill [::theme muted] -anchor w
 		}
 		# right end of the legend row: says whose curve the dim trace is
@@ -248,7 +248,7 @@ namespace eval ::crema::pages::crema_home {
 		# ---- [AI] note strip -----------------------------------------
 		dui add dbutton $page 120 1348 $R 1462 -tags home_ai_strip -shape round \
 			-radius 24 -fill [::theme button] -label "" \
-			-command { dui page load crema_advice }
+			-command [namespace current]::open_note
 		dui add shape round $page 160 1376 -bwidth 70 -bheight 56 -radius 16 \
 			-fill [::theme accent] -tags {home_ai_badge home_ai_strip}
 		dui add dtext $page 195 1404 -text "AI" -font_family "Mazzard SemiBold" \
@@ -256,14 +256,14 @@ namespace eval ::crema::pages::crema_home {
 			-tags {home_ai_badge_lbl home_ai_strip}
 		dui add dtext $page 265 1372 -text "" -tags {home_ai_note home_ai_strip} -font_size 16 \
 			-fill [::theme button_text_dark] -anchor nw -width 1480
-		dui add dtext $page [expr {$R - 40}] 1406 -text "Details ›" -font_size 19 \
+		dui add dtext $page [expr {$R - 40}] 1406 -text [::crema::tr "Details ›"] -font_size 19 \
 			-fill [::theme muted] -anchor e -tags {home_ai_details home_ai_strip}
 
 		# tag-level tap bindings: DUI binds presses to item IDs at creation,
 		# so items that JOIN a tap tag later need a direct canvas binding
 		catch {
 			.can bind home_ai_strip [::dui::platform::button_press] \
-				{ dui page load crema_advice }
+				[namespace current]::open_note
 			.can bind home_dial_tap [::dui::platform::button_press] \
 				{ dui page load crema_beans }
 			.can bind home_bean_tap [::dui::platform::button_press] \
@@ -279,7 +279,7 @@ namespace eval ::crema::pages::crema_home {
 		# waiting to be rated - one slot, its command dispatches on state
 		dui add dbutton $page 2080 1480 2480 1580 -tags home_advice_chip \
 			-shape round -radius 50 -fill [::theme accent] \
-			-label "Advice ready" -label_pos {0.5 0.5} \
+			-label [::crema::tr "Advice ready"] -label_pos {0.5 0.5} \
 			-label_font_family "Mazzard SemiBold" -label_font_size 20 \
 			-label_fill [::theme accent_text] -initial_state hidden \
 			-command ::crema::pages::crema_home::chip_press
@@ -300,6 +300,7 @@ namespace eval ::crema::pages::crema_home {
 	}
 
 	proc refresh_texts {} {
+		catch {dui item config crema_home home_dial_hint -text "[::crema::tr [::crema::dial_direction -1]]  ‹     ›  [::crema::tr [::crema::dial_direction 1]]"}
 		set page [namespace tail [namespace current]]
 		set bean "No bean set - tap to add"
 		if {$::settings(bean_type) ne "" || $::settings(bean_brand) ne ""} {
@@ -467,22 +468,22 @@ namespace eval ::crema::pages::crema_home {
 		# a shot waiting to be rated outranks everything except an in-flight ask
 		if {[::crema::advisor::has_pending] && $status ni {sending waiting}} {
 			dui item config $page home_advice_chip-btn -fill [::theme accent]
-			dui item config $page home_advice_chip-lbl -text "Rate your shot" \
+			dui item config $page home_advice_chip-lbl -text [::crema::tr "Rate your shot"] \
 				-fill [::theme accent_text]
 			dui item config $page home_advice_chip* -state normal
 		} elseif {$status in {sending waiting}} {
 			dui item config $page home_advice_chip-btn -fill [::theme button]
-			dui item config $page home_advice_chip-lbl -text "Asking the AI..." \
+			dui item config $page home_advice_chip-lbl -text [::crema::tr "Asking the AI..."] \
 				-fill [::theme muted]
 			dui item config $page home_advice_chip* -state normal
 		} elseif {$status eq "done" && !$seen} {
 			dui item config $page home_advice_chip-btn -fill [::theme accent]
-			dui item config $page home_advice_chip-lbl -text "Advice ready" \
+			dui item config $page home_advice_chip-lbl -text [::crema::tr "Advice ready"] \
 				-fill [::theme accent_text]
 			dui item config $page home_advice_chip* -state normal
 		} elseif {$status eq "error" && !$seen} {
 			dui item config $page home_advice_chip-btn -fill [::theme button]
-			dui item config $page home_advice_chip-lbl -text "Advice failed" \
+			dui item config $page home_advice_chip-lbl -text [::crema::tr "Advice failed"] \
 				-fill [::theme muted]
 			dui item config $page home_advice_chip* -state normal
 		} else {
@@ -672,10 +673,14 @@ namespace eval ::crema::pages::crema_home {
 
 	proc ghost_load {} {
 		variable ghost_loaded
-		# once per app run is enough; a new shot re-arms it via ghost_invalidate
-		if {$ghost_loaded} { return }
+		variable ghost_bag
+		set bag [::crema::advisor::current_bag]
+		set key [::crema::history::bag_key $bag]
+		if {$ghost_loaded && [info exists ghost_bag] && $ghost_bag eq $key} return
+		ghost_clear
+		set ghost_bag $key
 		set ghost_loaded 1
-		catch { ::crema::history::recent 1 ::crema::pages::crema_home::ghost_list }
+		catch { ::crema::history::recent 1 [list [namespace current]::ghost_list $key] [dict get $bag name] $bag }
 	}
 
 	proc ghost_invalidate {} {
@@ -684,18 +689,21 @@ namespace eval ::crema::pages::crema_home {
 		ghost_clear
 	}
 
-	proc ghost_list {rows} {
+	proc ghost_list {key rows} {
 		if {![llength $rows]} { return }
 		set id ""
 		catch { set id [dict get [lindex $rows 0] id] }
 		if {$id eq ""} { return }
-		catch { ::crema::history::get $id ::crema::pages::crema_home::ghost_loaded_cb }
+		catch { ::crema::history::get $id [list [namespace current]::ghost_loaded_cb $key] }
 	}
 
-	proc ghost_loaded_cb {s} {
+	proc ghost_loaded_cb {key s} {
 		if {![llength $s]} { return }
 		catch {
 			set p [dict get $s payload]
+			set rec [::crema::history::brew_record $p]
+			if {$key ne [::crema::history::bag_key [::crema::advisor::current_bag]] ||
+				$key ne [::crema::history::bag_key [dict get $rec bean]]} return
 			set el [dict get $p elapsed]
 			set pr [dict get $p pressure]
 			set fl [dict get $p flow]
@@ -746,8 +754,19 @@ namespace eval ::crema::pages::crema_home {
 
 	# the strip shows the freshest advice: local advisor state when we have
 	# it (updates the instant advice lands), otherwise the server's last shot
+	proc open_note {} {
+		if {[::crema::advisor::daily_recipe [::crema::advisor::current_bag]] ne ""} {dui page load crema_daily} else {dui page load crema_advice}
+	}
+
 	proc refresh_ai_note {} {
 		set page [namespace tail [namespace current]]
+		set daily [::crema::advisor::daily_recipe [::crema::advisor::current_bag]]
+		if {$daily ne ""} {
+			dui item config $page home_ai_badge_lbl -text "✓"
+			dui item config $page home_ai_note -text "[::crema::tr {Daily recipe}] · [::crema::advisor::grinder_instruction [dict get $daily setup brewed_profile profile_grinder_setting]]"
+			return
+		}
+		dui item config $page home_ai_badge_lbl -text "AI"
 		# trust the in-memory advice only when it belongs to the CURRENTLY loaded
 		# bean - otherwise it's a different bean's advice and we must fetch fresh
 		set cur [string trim [ifexists ::settings(bean_type) ""]]
@@ -775,10 +794,19 @@ namespace eval ::crema::pages::crema_home {
 		# Pull several (not just the newest) so a recent un-advised shot doesn't
 		# hide the last real advice for this bean.
 		set bean [string trim [ifexists ::settings(bean_type) ""]]
-		::crema::history::recent 8 ::crema::pages::crema_home::last_shot_loaded $bean
+		set bag [::crema::advisor::current_bag]
+		::crema::history::recent 8 [list [namespace current]::last_shot_loaded [::crema::history::bag_key $bag]] $bean $bag
 	}
 
-	proc last_shot_loaded {shots} {
+	proc last_shot_loaded {key shots} {
+		if {[::crema::advisor::daily_recipe [::crema::advisor::current_bag]] ne ""} return
+		if {$key ne [::crema::history::bag_key [::crema::advisor::current_bag]]} return
+		set matching {}
+		foreach s $shots {
+			set r [::crema::history::brew_record [dict get $s payload]]
+			if {[dict exists $r bean] && [::crema::history::bag_key [dict get $r bean]] eq $key} { lappend matching $s }
+		}
+		set shots $matching
 		set page [namespace tail [namespace current]]
 		if {[catch {
 			if {![llength $shots]} {
@@ -789,6 +817,7 @@ namespace eval ::crema::pages::crema_home {
 			# newest shot FIRST that actually carries advice (skip Save-only / failed ones)
 			set note ""
 			foreach s $shots {
+				if {[::crema::store::skipped [dict get $s payload]]} continue
 				set adv ""
 				catch { set adv [dict get $s advice] }
 				if {$adv ne "" && $adv ne "null"} {

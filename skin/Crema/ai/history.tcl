@@ -12,14 +12,78 @@ namespace eval ::crema::history {
 
 	proc standalone {} { return [expr {$::crema_settings(ai_mode) eq "standalone"}] }
 
+	# Keep the history ID, so replay always reads the original shot.
+	proc bag_key {bean} {
+		set parts {}
+		foreach k {name roaster roast_date bag_id} {
+			set v ""
+			if {[dict exists $bean $k]} { set v [string trim [dict get $bean $k]] }
+			if {$v eq "null"} { set v "" }
+			lappend parts $v
+		}
+		if {[lindex $parts 0] in {"" "New bean" "Unnamed"}} { return {} }
+		set source [expr {[standalone] ? "local" : $::crema_settings(server_url)}]
+		return [linsert $parts 0 $source]
+	}
+
+	proc best_id {key} {
+		if {$key ne "" && [info exists ::crema_settings(best_shots)] && [dict exists $::crema_settings(best_shots) $key]} {
+			return [dict get $::crema_settings(best_shots) $key]
+		}
+		return ""
+	}
+
+	proc keep_best {key id} {
+		if {$key eq "" || $id eq ""} { return 0 }
+		set before [ifexists ::crema_settings(best_shots) {}]
+		dict set ::crema_settings(best_shots) $key $id
+		::crema::save_settings
+		if {[catch {dict get [::crema::advisor::read_saved_dict [::crema::settings_filename]] best_shots $key} saved] || $saved ne $id} {
+			set ::crema_settings(best_shots) $before
+			return 0
+		}
+		return 1
+	}
+
+	proc brew_record {payload} {
+		if {[dict exists $payload answers crema_brew_setup]} { return [dict get $payload answers crema_brew_setup] }
+		return $payload
+	}
+
+	# Old companion records did not carry the tablet ID. Only link a local
+	# copy when the bag and the recorded pressure trace uniquely identify it.
+	proc local_shot_id {payload} {
+		if {[dict exists $payload answers crema_local_id]} {return [dict get $payload answers crema_local_id]}
+		if {![dict exists $payload bean name] || ![dict exists $payload pressure] || ![dict exists $payload elapsed]} {return ""}
+		set times [dict get $payload elapsed]; set pressures [dict get $payload pressure]
+		if {[llength $times] < 3 || [llength $pressures] != [llength $times]} {return ""}
+		set bean [dict get [brew_record $payload] bean]
+		foreach k {bag_id roast_date roaster} {
+			if {[dict exists $bean $k] && [dict get $bean $k] eq "null"} {dict unset bean $k}
+		}
+		set found ""
+		foreach shot [::crema::store::recent 0 [dict get $bean name] "" $bean {id elapsed pressure}] {
+			if {![dict exists $shot elapsed] || ![dict exists $shot pressure]} continue
+			if {[llength [dict get $shot elapsed]] != [llength $times] || [llength [dict get $shot pressure]] != [llength $pressures]} continue
+			set match 1
+			foreach a $times b [dict get $shot elapsed] c $pressures d [dict get $shot pressure] {
+				if {![string is double -strict $a] || ![string is double -strict $c] || $a != $b || $c != $d} {set match 0; break}
+			}
+			if {!$match} continue
+			if {$found ne ""} {return ""}
+			set found [dict get $shot id]
+		}
+		return $found
+	}
+
 	# recent {limit cb {bean ""}}: cb called as {cb <list-of-shots>} (empty on
 	# failure). When bean is non-empty, only shots for that bean are returned so
 	# the home strip / dashboard stay scoped to the loaded bean (no cross-bean bleed).
-	proc recent {limit cb {bean ""}} {
+	proc recent {limit cb {bean ""} {bag {}}} {
 		if {[standalone]} {
 			set out {}
 			set recs {}
-			catch { set recs [::crema::store::recent $limit $bean] }
+			catch { set recs [::crema::store::recent $limit $bean "" $bag] }
 			# per-record guard: a single partial/corrupt .shot file must NOT blank
 			# the whole history (one uncaught dict get used to abort the entire loop)
 			foreach rec $recs {

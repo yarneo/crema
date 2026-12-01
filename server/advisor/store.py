@@ -43,6 +43,22 @@ def insert_shot(payload: dict) -> int:
         return cur.lastrowid
 
 
+def archive_shot(payload: dict, key: str) -> int:
+    """A tablet can retry a save after losing the response."""
+    with _lock, _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT id FROM shots WHERE json_extract(payload, '$.answers.crema_archive_key') = ?",
+            (key,),
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        return conn.execute(
+            "INSERT INTO shots (created_at, payload, status) VALUES (?, ?, 'saved')",
+            (datetime.now(timezone.utc).isoformat(), json.dumps(payload)),
+        ).lastrowid
+
+
 def set_advice(shot_id: int, advice: dict) -> None:
     with _lock, _connect() as conn:
         conn.execute(
@@ -98,6 +114,34 @@ def recent_shots(limit: int = 20, bean: str | None = None) -> list[dict]:
     if bean:
         shots = [s for s in shots if s["payload"].get("bean", {}).get("name") == bean]
     return shots[:limit]
+
+
+def previous_for_bag(shot_id: int, bean: dict, limit: int = 8) -> list[dict]:
+    if not bean.get("name"):
+        return []
+    with _lock, _connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM shots WHERE id < ?
+               AND coalesce(cast(json_extract(payload, '$.answers.skip_dial_in') AS integer), 0) = 0
+               AND json_extract(payload, '$.bean.name') = ?
+               AND coalesce(json_extract(payload, '$.bean.roaster'), '') = ?
+               AND coalesce(json_extract(payload, '$.bean.roast_date'), '') = ?
+               AND coalesce(cast(json_extract(payload, '$.bean.bag_id') AS text), '') = ?
+               ORDER BY id DESC LIMIT ?""",
+            (shot_id, bean["name"], bean.get("roaster") or "", bean.get("roast_date") or "",
+             str(bean.get("bag_id") or ""), limit),
+        ).fetchall()
+        skipped = {str(row[0]) for row in conn.execute(
+            """SELECT json_extract(payload, '$.answers.crema_local_id') FROM shots
+               WHERE cast(json_extract(payload, '$.answers.skip_dial_in') AS integer) = 1
+               AND json_extract(payload, '$.bean.name') = ?""", (bean["name"],)
+        )}
+    history = [_row_to_dict(row) for row in rows]
+    for shot in history:
+        answers = shot["payload"].get("answers", {})
+        if str(answers.get("comparison_previous_id", "")) in skipped:
+            shot["payload"]["answers"] = {k: v for k, v in answers.items() if not k.startswith("comparison_")}
+    return history
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict:

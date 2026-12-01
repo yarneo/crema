@@ -21,6 +21,8 @@ ai/store.tcl
 ai/history.tcl
 ai/advisor.tcl
 ai/setup.tcl
+ai/i18n.tcl
+ai/translations.json
 ai/pages.tcl
 ai/dashboard.tcl
 ai/home.tcl

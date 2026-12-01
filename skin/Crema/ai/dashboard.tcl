@@ -24,7 +24,7 @@ namespace eval ::crema::pages::crema_dashboard {
 		variable max_rows
 		set page [namespace tail [namespace current]]
 
-		dui add dtext $page 120 120 -text "Recent shots" \
+		dui add dtext $page 120 120 -text [::crema::tr "Recent shots"] \
 			-font_family "Mazzard SemiBold" -font_size 38 \
 			-fill [::theme background_text] -anchor w
 
@@ -256,7 +256,7 @@ namespace eval ::crema::pages::crema_dashboard {
 			if {[bag_key $rec] ne $key} { continue }
 			set pl ""
 			catch { set pl [dict get $rec payload] }
-			if {$pl eq ""} { continue }
+			if {$pl eq "" || [::crema::store::skipped $pl]} { continue }
 			incr total
 			if {[llength $picked] < 8} { lappend picked $pl }
 		}
@@ -508,6 +508,7 @@ namespace eval ::crema::pages::crema_dashboard {
 			dui item config $page row_${r}_bean  -text $bean
 			dui item config $page row_${r}_inout -text $inout
 			dui item config $page row_${r}_meta  -text [join $meta "  ·  "]
+			if {[::crema::store::skipped $p]} {set summary [::crema::tr {Skipped for dial-in}]}
 			dui item config $page row_${r}_advice -text $summary
 
 			# An unrated shot shows no chip at all rather than a grey zero: it is

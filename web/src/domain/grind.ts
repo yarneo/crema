@@ -90,3 +90,47 @@ export function startingGrind(range: string | null | undefined): number | null {
   const middle = snapGrind((parsed.min + parsed.max) / 2);
   return isSaneGrind(middle) ? middle : null;
 }
+
+export interface GrinderDial {
+  mode: 'clicks' | 'stepless';
+  clickSize: number;
+  finer: 'higher' | 'lower';
+}
+
+export const defaultDial: GrinderDial = { mode: 'stepless', clickSize: 1, finer: 'lower' };
+
+export function validDial(value: unknown): value is GrinderDial {
+  if (!value || typeof value !== 'object') return false;
+  const d = value as Partial<GrinderDial>;
+  return (d.mode === 'clicks' || d.mode === 'stepless') && (d.finer === 'lower' || d.finer === 'higher') &&
+    typeof d.clickSize === 'number' && d.clickSize >= 0.0001 && d.clickSize <= 100;
+}
+
+export function dialStep(dial = defaultDial): number {
+  return dial.mode === 'clicks' ? dial.clickSize : 0.05;
+}
+
+/** Each click starts at the confirmed dial mark, including grinders with an offset scale. */
+export function reachableGrind(base: number | null, target: number | null, dial = defaultDial): number | null {
+  if (target === null || dial.mode === 'stepless') return target;
+  const origin = base ?? 0;
+  const offset = target - origin;
+  const clicks = Math.round(Math.abs(offset) / dial.clickSize + 1e-10);
+  const result = Number((origin + Math.sign(offset) * clicks * dial.clickSize).toFixed(10));
+  return isSaneGrind(result) ? result : base;
+}
+
+export function dialMove(from: number, to: number, dial = defaultDial, tr = (s: string) => s): string {
+  if (to === from) return tr('Keep grinder at') + ' ' + to;
+  const direction = (to > from) === (dial.finer === 'higher') ? 'finer' : 'coarser';
+  const amount = Number(Math.abs(to - from).toFixed(10));
+  if (dial.mode === 'stepless') return amount + ' ' + tr(direction);
+  const clicks = Math.round(amount / dial.clickSize);
+  return clicks + ' ' + tr(clicks === 1 ? 'click' : 'clicks') + ' ' + tr(direction);
+}
+
+export function dialPrompt(dial = defaultDial): string {
+  const mode = dial.mode === 'stepless' ? 'Stepless dial.' :
+    `One click = ${dial.clickSize} dial units. Use only whole clicks from the recorded setting. If a full click would overshoot, keep the dial and consider a yield change.`;
+  return `${mode} ${dial.finer === 'higher' ? 'Higher' : 'Lower'} numbers are finer. Delta is signed dial units (target minus current). Put dial numbers in the grind action and keep diagnosis focused on taste and flow.`;
+}

@@ -173,7 +173,7 @@ export class Gateway {
 
   /** The current recipe, as the machine has it. */
   readWorkflow(): Promise<WorkflowWire> {
-    return this.request<WorkflowWire>('/api/v1/workflow');
+    return this.request<WorkflowWire>('/api/v1/workflow', { cache: 'no-store' });
   }
 
   /**
@@ -206,6 +206,10 @@ export class Gateway {
   /** Every profile the gateway knows, each wrapped with its content hash id. */
   readProfiles(): Promise<ProfileEntryWire[]> {
     return this.request<ProfileEntryWire[]>('/api/v1/profiles');
+  }
+
+  readProfile(id: string): Promise<ProfileEntryWire> {
+    return this.request<ProfileEntryWire>(`/api/v1/profiles/${encodeURIComponent(id)}`, { cache: 'no-store' });
   }
 
   createProfile(profile: ProfileWire): Promise<ProfileEntryWire> {

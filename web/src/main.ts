@@ -21,37 +21,43 @@ import { Gateway, resolveGatewayOrigin } from './gateway/client.ts';
 import { diffToWorkflowPatch, undoPatch, workflowToRecipe } from './gateway/workflow.ts';
 import type { BeanBatchWire, BeanWire, DeviceInfoWire, ProfileEntryWire, WorkflowPatch, WorkflowWire } from './gateway/types.ts';
 import { describeFailedConnect } from './gateway/devices.ts';
-import { applyDiff, describeApplied, diffRecipe, type Recipe } from './domain/recipe.ts';
+import { applyDiff, diffRecipe, formatValue, fieldChanged, type Recipe } from './domain/recipe.ts';
 import type { Profile } from './domain/profile.ts';
 import { addStep, duplicateProfile, editStep, moveStep, newProfile, profileProblem, removeStep } from './domain/profile-edit.ts';
-import { formatGrind, isSaneGrind, snapGrind, startingGrind } from './domain/grind.ts';
+import { formatGrind, isSaneGrind, defaultDial, dialStep, validDial, startingGrind } from './domain/grind.ts';
 import { last } from './domain/last.ts';
 import { applyCompatFlags } from './compat.ts';
 import { buildTrail, type TrailNode, type TrailShot } from './domain/trail.ts';
-import { describeRating, EMPTY_RATING, type Rating, type RatingKey } from './domain/rating.ts';
+import { recordedDial, recordedSetup, restoreSetup, replayShot, replaySummary } from './domain/replay.ts';
+import { dialInShots, bestOverlay, bestShotChanges, compareShot, sameCoffee, comparisonQuestion, isGoalFit, type Outcome } from './domain/shot-comparison.ts';
+import { describeRating, EMPTY_RATING, isRated, isTasteGoal, type Rating, type RatingKey } from './domain/rating.ts';
 import { analyseFlowPhases } from './advice/phases.ts';
 import { parseAdvice } from './advice/parse.ts';
+import { appliedSummary, grinderInstruction, verifyGrinder, verifyProfile } from './advice/readback.ts';
 import { applyToWorkflow } from './advice/apply.ts';
-import { adviceToDiff } from './advice/proposal.ts';
+import { fixedSettings, respectLocks, type BagLocks } from './advice/bag-locks.ts';
+import { fitAdviceToDial, adviceToDiff } from './advice/proposal.ts';
 import { buildPrompt, buildStarterPrompt, daysOffRoast } from './advice/prompt.ts';
 import { askProvider, PROVIDERS, resolveBaseUrl, type ProviderId } from './advice/provider.ts';
 import { discoverServer } from './advice/discover.ts';
 import type { Advice } from './advice/schema.ts';
 import type { ShotCurves } from './advice/curves.ts';
 import { LiveMonitor, toCurves, type LiveShot } from './live.ts';
-import { hasCurves, needsRating, newShotRecord, Store, type ShotRecord } from './store.ts';
+import { hasCurves, needsRating, newShotRecord, Store, type DailyRecipe, type ShotRecord } from './store.ts';
 import type { CommandableState } from './gateway/types.ts';
 import {
+  escapeHtml,
   renderAdvice,
-  renderAdviceStrip,
+  renderAdviceStrip, renderDailyRecipe,
   renderBean,
-  renderBeansScreen,
+  renderBeansScreen, renderBagRecap,
   BAG_SIZE_START_G,
   renderLive,
   renderNav,
   renderProfiles,
   renderProfileEditor,
   renderRating,
+  renderShotComparison,
   renderRecipe,
   renderSetup,
   renderShot,
@@ -72,6 +78,7 @@ import {
   type ShotChartModel,
   type Tab
 } from './ui/views.ts';
+import { setLanguage, translate } from './ui/i18n.ts';
 import { DEFAULT_SETTINGS, isReady, loadKnownGhc, loadSettings, saveKnownGhc, saveSettings, type CremaSettings, type Theme } from './settings.ts';
 import { watchSafeArea } from './safearea.ts';
 import { captureForms, captureScroll, restoreForms, restoreScroll } from './formstate.ts';
@@ -154,7 +161,7 @@ interface State {
   /** The shot in progress, if any. */
   live: LiveShot | null;
   /** The finished shot awaiting a rating, plus its curves. */
-  pending: { record: ShotRecord; curves: ShotCurves } | null;
+  pending: { record: ShotRecord; curves: ShotCurves; previous: ShotRecord | null } | null;
   rating: Rating;
   asking: boolean;
   /** When the current advice request started, for the waiting readout. */
@@ -187,9 +194,11 @@ interface State {
   storedRebuttalReasons: string[];
   deleteArmedShotId: string | null;
   comparisonOffset: number;
+  comparingBest: boolean;
   historyTrailOffset: number;
   chartExpanded: boolean;
   shotActionError: string | null;
+  replayResult: { id: string; summary: ReturnType<typeof replaySummary> } | null;
   settings: CremaSettings;
   settingsSaved: boolean;
   setupKeyVisible: boolean;
@@ -258,9 +267,11 @@ const state: State = {
   storedRebuttalReasons: [],
   deleteArmedShotId: null,
   comparisonOffset: 0,
+  comparingBest: false,
   historyTrailOffset: 0,
   chartExpanded: false,
   shotActionError: null,
+  replayResult: null,
   settings: loadSettings(),
   settingsSaved: false,
   setupKeyVisible: false,
@@ -302,11 +313,12 @@ function trailNodes(anchor: ShotRecord | string | null = currentBean().name): Tr
   const pendingId = state.pending?.record.id ?? null;
 
   const shots: TrailShot[] = state.records
-    .filter((r) => r.id !== pendingId)
+    .filter((r) => !r.skipDialIn && r.id !== pendingId)
     .filter((r) => typeof anchor === 'object' && anchor !== null ? sameDialIn(anchor, r) : r.bean.name === beanName)
     .map((r) => ({ id: r.id, at: r.at, score: r.rating.score, recipe: r.recipe }));
 
-  if (state.pending && state.pending.record.bean.name === beanName) {
+  if (state.pending && !state.pending.record.skipDialIn && state.pending.record.bean.name === beanName &&
+      (!anchor || typeof anchor === 'string' || sameCoffee(anchor.bean, state.pending.record.bean))) {
     shots.push({
       id: state.pending.record.id,
       at: state.pending.record.at,
@@ -361,7 +373,7 @@ function historyTrailLabel(record: ShotRecord | null): string | null {
  * sample pill exists to prevent.
  */
 function previousRecord(current: ShotRecord): ShotRecord | null {
-  return state.records.find((record) => record.at < current.at && sameDialIn(current, record) && hasCurves(record)) ?? null;
+  return state.records.find((record) => !record.skipDialIn && record.at < current.at && sameDialIn(current, record) && hasCurves(record)) ?? null;
 }
 
 function previousCurves(current: ShotRecord): ShotCurves | null {
@@ -389,9 +401,9 @@ function shotChart(): { curves: ShotCurves | null; evidence: Advice['evidence'];
   if (state.live) {
     const activeBatchId = state.workflow?.context?.beanBatchId ?? null;
     const latest = state.records.find((record) =>
-      record.bean.name === currentBean().name &&
+      !record.skipDialIn && record.bean.name === currentBean().name &&
       hasCurves(record) &&
-      (activeBatchId === null || record.bean.batchId === undefined || record.bean.batchId === activeBatchId)
+      (activeBatchId === null || record.bean.batchId === activeBatchId)
     );
     return { curves: toCurves(state.live), evidence: [], previous: latest?.curves ?? null };
   }
@@ -404,7 +416,8 @@ function shotChart(): { curves: ShotCurves | null; evidence: Advice['evidence'];
     };
   }
 
-  const latest = state.records.find((r) => hasCurves(r));
+  const activeBag = state.workflow?.context?.beanBatchId;
+  const latest = state.records.find(r => hasCurves(r) && (!activeBag || r.bean.batchId === activeBag));
   if (latest?.curves) {
     return { curves: latest.curves, evidence: [], previous: previousCurves(latest) };
   }
@@ -562,6 +575,183 @@ function waterModel() {
   };
 }
 
+interface BestShotView {
+  batch: string | null;
+  shot: ShotRecord | null;
+  setup: WorkflowWire | null;
+}
+type BagSource = { shot: ShotRecord; date: string; setup: Awaited<ReturnType<typeof recordedSetup>> };
+interface BagOffer { batch: string; sources: BagSource[]; index: number; message: string; done: boolean }
+let bagOffer: BagOffer | null = null;
+
+function olderBags(target: BeanBatchWire) {
+  return (state.batches ?? []).filter(b => b.id && b.id !== target.id &&
+    (!b.beanId || !target.beanId || b.beanId === target.beanId) &&
+    (!target.roastDate || !b.roastDate || b.roastDate.slice(0, 10) <= target.roastDate.slice(0, 10)));
+}
+
+async function loadBagOffer(view: BagOffer, batch: BeanBatchWire) {
+  if (state.records.some(r => r.bean.batchId === batch.id) || await store.readBagStart(view.batch)) return;
+  const coffee = currentBean();
+  const beanId = state.activeBeanId;
+  const sources = await Promise.all(olderBags(batch).map(async b => {
+    const shot = await store.bestShot(b.id!);
+    if (!shot || (shot.bean.beanId && beanId ? shot.bean.beanId !== beanId :
+      shot.bean.name !== coffee.name || shot.bean.roaster !== coffee.roaster)) return null;
+    const setup = await recordedSetup(gateway, shot).catch(() => null);
+    return setup ? {shot, setup, date: b.roastDate?.slice(0, 10) ?? ''} : null;
+  }));
+  if (bagOffer !== view || !sources.some(Boolean)) return;
+  if (await store.hasShotForBag(view.batch, state.records) || bagOffer !== view) return;
+  view.sources = sources.filter((s): s is BagSource => s !== null).sort((a, b) => b.shot.at - a.shot.at);
+  render();
+}
+
+function refreshBagOffer() {
+  const target = state.tab === 'beans' ? activeBatch() : null;
+  if (!target?.id) { bagOffer = null; return; }
+  if (bagOffer?.batch === target.id) return;
+  const view = {batch: target.id, sources: [], index: 0, message: '', done: false};
+  bagOffer = view;
+  void loadBagOffer(view, target).catch(() => {});
+}
+
+async function chooseBagStart(copy: boolean) {
+  const view = bagOffer, source = view?.sources[view.index];
+  if (!view || !source || view.done || state.busy || state.live || isRunningMachineState(state.machineState)) return;
+  state.busy = true;
+  render();
+  try {
+    if (await store.hasShotForBag(view.batch, state.records) || await store.readBagStart(view.batch)) {
+      view.sources = [];
+      return;
+    }
+    if (copy && (await store.bestShot(source.shot.bean.batchId!))?.id !== source.shot.id) {
+      bagOffer = null;
+      return;
+    }
+    const current = await gateway.readWorkflow();
+    if (bagOffer !== view || current.context?.beanBatchId !== view.batch || state.live || isRunningMachineState(state.machineState)) return;
+    const saved = copy ? await restoreSetup(gateway, { profile: source.setup.profile, context: {
+      ...source.setup.context, coffeeName: current.context.coffeeName, coffeeRoaster: current.context.coffeeRoaster, beanBatchId: view.batch
+    } }) : current;
+    state.workflow = saved;
+    state.recipe = workflowToRecipe(saved);
+    if (!await store.saveBagStart(view.batch, copy ? source.shot.id : null, saved)) throw new Error(translate('Could not save. Try again.'));
+    state.lastApplied = null;
+    view.done = true;
+    view.message = translate(copy ? 'Starting point saved for this bag' : 'Starting fresh') + ' · ' + replaySummary(saved).dial;
+  } catch (cause) { view.message = (cause as Error).message; }
+  finally { state.busy = false; render(); }
+}
+
+let recap: { batch: string; history: ShotRecord[] | null; cursor: number } | null = null;
+let bestView: BestShotView = { batch: null, shot: null, setup: null };
+
+let lockView: { batch: string; locks?: BagLocks; error?: string } | null = null;
+
+function refreshLocks(): void {
+  const batch = state.workflow?.context?.beanBatchId;
+  if (!batch) { lockView = null; return; }
+  if (lockView?.batch === batch) return;
+  const view: NonNullable<typeof lockView> = { batch };
+  lockView = view;
+  void store.readBagLocks(batch).then(locks => { view.locks = locks; })
+    .catch(() => { view.error = translate('Could not read fixed settings'); })
+    .finally(() => { if (lockView === view) render(); });
+}
+
+async function toggleLock(field: keyof BagLocks): Promise<void> {
+  const view = lockView;
+  if (!view?.locks || state.busy) return;
+  state.busy = true;
+  render();
+  try {
+    const workflow = await gateway.readWorkflow();
+    if (workflow.context?.beanBatchId !== view.batch) { state.workflow = workflow; return; }
+    const current = field === 'doseG' ? workflow.context?.targetDoseWeight : Number(workflow.context?.grinderSetting);
+    const value = view.locks[field] !== undefined ? null : current ?? null;
+    if (view.locks[field] === undefined && (value == null || !Number.isFinite(value) || value <= 0))
+      throw new Error(translate('Set a value first'));
+    await store.setBagLock(view.batch, field, value);
+    view.locks = await store.readBagLocks(view.batch);
+    if ((view.locks[field] ?? null) !== value) throw new Error(translate('Could not verify fixed settings'));
+    view.error = undefined;
+  } catch (err) { view.error = (err as Error).message; }
+  finally { state.busy = false; render(); }
+}
+
+let dailyView: { batch: string; recipe?: DailyRecipe | null } | null = null;
+
+function refreshDailyRecipe(): void {
+  const batch = state.tab === 'shots' && state.selectedShotId
+    ? state.records.find(r => r.id === state.selectedShotId)?.bean.batchId : state.workflow?.context?.beanBatchId;
+  if (!batch) { dailyView = null; return; }
+  if (dailyView?.batch === batch) return;
+  const view: NonNullable<typeof dailyView> = { batch };
+  dailyView = view;
+  void store.dailyRecipe(batch).then(recipe => { view.recipe = recipe; })
+    .catch(err => { if (dailyView === view) state.error = (err as Error).message; })
+    .finally(() => { if (dailyView === view) render(); });
+}
+
+async function chooseDailyRecipe(batch: string, record?: ShotRecord, fromRating = false): Promise<void> {
+  if (state.busy || state.asking || state.reviewingShotId || !batch) return;
+  const pending = state.pending;
+  state.busy = true;
+  state.shotActionError = state.adviceError = state.error = null;
+  render();
+  try {
+    const recipe = record ? { shotId: record.id, setup: await recordedSetup(gateway, record) } : null;
+    if (recipe && recipe.setup.context.beanBatchId !== batch) throw new Error('The recorded setup belongs to another bag.');
+    if (record && (fromRating || record.id === pending?.record.id)) {
+      const saved = {...record, rating: {...record.rating}, deferred: true};
+      if (!await store.saveShot(saved)) throw new Error(translate('Could not save. Try again.'));
+      state.records = state.records.map(r => r.id === saved.id ? saved : r);
+    }
+    await store.saveDailyRecipe(batch, recipe);
+    if (dailyView?.batch === batch) dailyView = {batch, recipe};
+    if (recipe && state.pending === pending && pending?.record.id === record?.id) {
+      state.pending = null;
+      state.rating = {...EMPTY_RATING};
+    }
+  } catch (err) {
+    state.shotActionError = state.adviceError = state.error = (err as Error).message;
+  } finally { state.busy = false; render(); }
+}
+
+function refreshBestShot(): void {
+  const batch = state.tab === 'beans' ? activeBatch()?.id
+    : state.tab === 'shots' ? state.records.find(r => r.id === state.selectedShotId)?.bean.batchId : null;
+  if (bestView.batch === (batch ?? null)) return;
+  const view: BestShotView = { batch: batch ?? null, shot: null, setup: null };
+  bestView = view;
+  if (batch) void store.bestShot(batch).then(async shot => {
+    const setup = shot ? await recordedSetup(gateway, shot).catch(() => null) : null;
+    if (bestView !== view) return;
+    view.shot = shot;
+    view.setup = setup;
+    render();
+  });
+}
+
+async function keepBestShot(record: ShotRecord): Promise<void> {
+  if (state.busy || !record.bean.batchId) return;
+  state.busy = true;
+  state.shotActionError = null;
+  render();
+  try {
+    if (await store.keepBestShot(record)) {
+      if (bestView.batch === record.bean.batchId) bestView = { batch: null, shot: null, setup: null };
+    } else if (state.selectedShotId === record.id) {
+      state.shotActionError = translate('Could not save your best shot. Try again.');
+    }
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
 /** The selected stored shot, replayed from its own record. */
 function shotDetail(): ShotDetailModel | null {
   const record = state.records.find((r) => r.id === state.selectedShotId);
@@ -571,19 +761,36 @@ function shotDetail(): ShotDetailModel | null {
   const out = record.finalYieldG;
   const tasted = describeRating(record.rating);
   const comparisons = comparisonRecords(record);
-  const compared = selectedComparison(record);
+  const favorite = bestView.shot;
+  const best = favorite && favorite.id !== record.id && record.bean.batchId && favorite.bean.batchId === record.bean.batchId ? favorite : null;
+  const comparingBest = Boolean(state.comparingBest && best);
+  const compared = comparingBest ? best : selectedComparison(record);
+  const overlay = comparingBest && best ? bestOverlay(best.curves, record.curves) : compared?.curves ?? null;
+
+  const storedAdvice = record.advice?.full && respectLocks(fitAdviceToDial(record.advice.full, record.recipe.grind, state.settings.dial),
+    record.bean.batchId === lockView?.batch ? lockView?.locks ?? {} : {});
 
   return {
     id: record.id,
+    skipDialIn: record.skipDialIn,
+    dailyChoice: record.bean.batchId && dailyView?.batch === record.bean.batchId && dailyView.recipe !== undefined ? dailyView.recipe?.shotId === record.id : undefined,
     summary: dose !== null && out !== null ? `${dose.toFixed(1)}g → ${out.toFixed(1)}g` : 'Shot',
     when: new Date(record.at).toLocaleString(),
     profileTitle: record.recipe.profileTitle ?? '—',
     coffeeName: record.bean.name ?? '',
     rating: tasted || 'not rated',
     score: record.rating.score,
-    advice: record.advice,
+    advice: storedAdvice ? { ...record.advice!, summary: storedAdvice.screenSummary, diagnosis: storedAdvice.diagnosis } : record.advice,
     ready: isReady(state.settings),
-    busy: state.reviewingShotId === record.id,
+    busy: state.busy || state.reviewingShotId === record.id,
+    recordedDial: grinderInstruction(recordedDial(record)),
+    canCompareBest: Boolean(best),
+    bestChanges: comparingBest && best ? bestShotChanges(best, record) : undefined,
+    hasBestOverlay: Boolean(overlay),
+    bestSetupUnverified: comparingBest && (record.setupVerified === false || best?.setupVerified === false),
+    bestForBag: record.bean.batchId ? bestView.shot?.id === record.id : undefined,
+    replayBusy: state.live !== null || isRunningMachineState(state.machineState) || state.busy || state.reviewingShotId !== null,
+    replayResult: state.replayResult?.id === record.id ? state.replayResult.summary : undefined,
     canApply: record.advice?.full !== undefined && state.workflow !== null,
     rebuttalOpen: state.storedRebuttalOpen,
     rebuttalText: state.storedRebuttalText,
@@ -593,9 +800,10 @@ function shotDetail(): ShotDetailModel | null {
     chart: hasCurves(record)
       ? {
           ...record.curves!,
-          previous: compared?.curves ?? null,
-          comparisonLabel: comparisonLabel(compared),
-          canCycleComparison: comparisons.length > 0,
+          previous: overlay,
+          comparisonLabel: comparingBest ? translate('Saved best · dashed') : comparisonLabel(compared),
+          comparingBest,
+          canCycleComparison: !comparingBest && comparisons.length > 0,
           evidence: [],
           title: 'Shot curves',
           phases: analyseFlowPhases({
@@ -628,13 +836,13 @@ function shotRows(): ShotRow[] {
       profileTitle: r.recipe.profileTitle ?? '—',
       coffeeName: r.bean.name ?? '',
       summary,
-      grind: r.recipe.grind === null ? '—' : r.recipe.grind.toFixed(2),
+      grind: r.recipe.grind === null ? '—' : formatGrind(r.recipe.grind),
       duration: elapsed === null ? '—' : `${Math.round(elapsed)}s`,
       score,
       scoreValue: r.rating.score,
       taste: r.rating.taste,
-      adviceSummary: r.advice?.summary ?? null,
-      inTrail: trailRecord !== null && sameDialIn(trailRecord, r)
+      adviceSummary: r.skipDialIn ? translate('Skipped for dial-in') : r.advice?.summary ?? null,
+      inTrail: !r.skipDialIn && trailRecord !== null && sameDialIn(trailRecord, r)
     };
   });
 }
@@ -655,12 +863,15 @@ function renderBrew(): string {
     : null;
 
   // Real advice once we have it, the sample only as a placeholder.
-  const source = state.advice;
+  const locks = lockView?.locks ?? {};
+  const source = state.advice && respectLocks(state.advice, locks);
   const advice = source
     ? {
         diagnosis: source.diagnosis,
+        fixed: fixedSettings(locks),
         confidence: source.confidence,
-        diff: adviceToDiff(source, state.adviceBase?.recipe ?? state.recipe),
+        dial: state.settings.dial ?? defaultDial,
+        diff: adviceToDiff(source, state.adviceBase?.recipe ?? state.recipe, state.settings.dial, locks),
         canUndo: state.lastApplied !== null,
         busy: state.busy,
         rebuttalOpen: state.rebuttalOpen,
@@ -687,10 +898,13 @@ function renderBrew(): string {
       ${renderRating({
         rating: state.rating,
         shotSummary: pendingSummary,
-        asking: state.asking,
+        asking: state.asking || state.busy,
         error: state.adviceError,
-        ready: isReady(state.settings)
-        ,grind: state.pending.record.recipe.grind
+        ready: isReady(state.settings),
+        comparison: pendingComparison(),
+        offerTasteGoal: state.pending.record.firstForBag,
+        canChooseDaily: !!state.pending.record.bean.batchId,
+        grind: state.pending.record.recipe.grind
       })}
     </main>`;
   }
@@ -700,12 +914,12 @@ function renderBrew(): string {
   }
 
   const liveSample = state.live ? last(state.live.samples) : null;
-  const latestSavedAdvice = state.records.find((record) => record.advice !== null)?.advice ?? null;
+  const latestSavedAdvice = state.records.find((record) => !record.skipDialIn && record.advice !== null)?.advice ?? null;
   const statusMessage = state.live
-    ? 'Watching this shot. Taste it when it finishes.'
+    ? translate('Watching this shot. Taste it when it finishes.')
     : latestSavedAdvice?.summary ?? (chart.curves === null
-      ? 'Pull a shot and Crema will read it.'
-      : 'Ready for the next shot.');
+      ? translate('Pull a shot and Crema will read it.')
+      : translate('Ready for the next shot.'));
 
   return `
     <div class="brew-layout">
@@ -731,7 +945,7 @@ function renderBrew(): string {
         <div class="shot-stage">${renderShot(
           chart.curves === null ? null : { ...chart.curves, previous: chart.previous, evidence: chart.evidence, phases }
         )}</div>
-        ${renderAdviceStrip(
+        ${dailyView?.recipe && !state.asking && !state.appliedNote ? renderDailyRecipe(replaySummary(dailyView.recipe.setup), state.busy, true) : renderAdviceStrip(
           statusMessage,
           latestSavedAdvice !== null,
           brewStarterModel(),
@@ -764,10 +978,29 @@ function renderBody(): string {
       }
       return state.profiles === null ? loading('profiles') : renderProfiles(profileRows(), state.profileFilter, state.busy);
     case 'beans':
+      if (recap && activeBatch()?.id === recap.batch) {
+        return renderBagRecap(currentBean().name ?? '', activeBatch()?.roastDate ?? null, recap.history, recap.cursor,
+          state.busy || !!state.live || isRunningMachineState(state.machineState));
+      }
       return state.beans === null
         ? loading('beans')
         : renderBeansScreen({
+            locks: activeBatch()?.id === lockView?.batch ? lockView : null,
+            daily: dailyView?.recipe && activeBatch()?.id === dailyView.batch ? replaySummary(dailyView.recipe.setup) : null,
+            dose: state.recipe.doseG,
             rows: beanRows(),
+            previousBag: bagOffer && bagOffer.sources[bagOffer.index] && !state.records.some(r => r.bean.batchId === bagOffer!.batch)
+              ? { source: bagOffer.sources[bagOffer.index]!, targetDate: activeBatch()?.roastDate?.slice(0, 10) ?? '', count: bagOffer.sources.length,
+                  index: bagOffer.index, message: bagOffer.message, done: bagOffer.done,
+                  busy: state.busy || !!state.live || isRunningMachineState(state.machineState) } : null,
+            best: bestView.shot ? {
+              id: bestView.shot.id, profile: bestView.setup?.profile?.title ?? null,
+              dose: bestView.setup?.context?.targetDoseWeight ?? null,
+              yield: bestView.setup?.context?.targetYield ?? bestView.setup?.profile?.target_weight ?? null,
+              dial: bestView.setup ? replaySummary(bestView.setup).dial : grinderInstruction(recordedDial(bestView.shot)),
+              unavailable: !bestView.setup,
+              busy: state.busy || state.live !== null || isRunningMachineState(state.machineState)
+            } : null,
             busy: state.busy,
             activeBeanId: state.activeBeanId,
             activeBeanName: (state.beans ?? []).find((b) => b.id === state.activeBeanId)?.name ?? null,
@@ -816,6 +1049,15 @@ function formSubmitted(key: string): void {
 }
 
 function render(): void {
+  if (recap && (state.tab !== 'beans' || activeBatch()?.id !== recap.batch)) recap = null;
+  refreshDailyRecipe();
+  refreshLocks();
+  refreshBestShot();
+  refreshBagOffer();
+  const preference = state.settings.language;
+  const lang = setLanguage(preference ? [preference] : navigator.languages || [navigator.language]);
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'he' || lang === 'ar' ? 'rtl' : 'ltr';
   // Rendering replaces the whole tree, so anything half-typed has to be
   // carried across it by hand. See formstate.ts.
   const snapshot = captureForms(root, document, submittedForms);
@@ -864,7 +1106,7 @@ function render(): void {
         // only place that says whether the machine is connected.
         compact: state.tab !== 'brew'
       })}
-      ${state.error ? `<section class="notice" role="status">${state.error}</section>` : ''}
+      ${state.error ? `<section class="notice" role="status">${escapeHtml(state.error)}</section>` : ''}
       ${renderBody()}
       <footer class="nav-dock">${renderNav(state.tab, !isReady(state.settings))}</footer>
       ${state.chartExpanded && expanded ? renderGraphOverlay(expanded) : ''}
@@ -903,7 +1145,7 @@ async function refreshActiveBeanContext(): Promise<void> {
   try {
     const beans = state.beans ?? await gateway.readBeans();
     state.beans = beans;
-    const bean = beans.find((candidate) => candidate.name === name) ?? null;
+    const bean = beans.find((candidate) => candidate.name === name && candidate.roaster === currentBean().roaster) ?? null;
     state.activeBeanId = bean?.id ?? null;
     state.batches = bean?.id ? await gateway.readBatches(bean.id) : null;
     render();
@@ -919,7 +1161,7 @@ async function loadTab(tab: Tab): Promise<void> {
     if (tab === 'beans' && state.beans === null) {
       state.beans = await gateway.readBeans();
       const activeName = currentBean().name;
-      const active = state.beans.find((bean) => bean.name === activeName) ?? null;
+      const active = state.beans.find((bean) => bean.name === activeName && bean.roaster === currentBean().roaster) ?? null;
       state.activeBeanId = active?.id ?? null;
       if (state.activeBeanId !== null) state.batches = await gateway.readBatches(state.activeBeanId);
     }
@@ -935,6 +1177,30 @@ async function loadTab(tab: Tab): Promise<void> {
 // ---------------------------------------------------------------------------
 // The loop
 // ---------------------------------------------------------------------------
+
+function captureBrewSetup(workflow: WorkflowWire | null) {
+  const context = workflow?.context;
+  const name = context?.coffeeName ?? null;
+  const roaster = context?.coffeeRoaster ?? null;
+  const bean = state.beans?.find(b => b.name === name && b.roaster === roaster);
+  const batchId = context?.beanBatchId ?? null;
+  const batch = batchId ? state.batches?.find(b => b.id === batchId) : null;
+  return {
+    recipe: workflow ? workflowToRecipe(workflow) : { ...state.recipe },
+    profile: workflow?.profile,
+    context: context && {
+      coffeeName: context.coffeeName, coffeeRoaster: context.coffeeRoaster, beanBatchId: context.beanBatchId,
+      targetDoseWeight: context.targetDoseWeight, targetYield: context.targetYield, finalBeverageType: context.finalBeverageType,
+      grinderId: context.grinderId, grinderModel: context.grinderModel, grinderSetting: context.grinderSetting
+    },
+    grinderModel: context?.grinderModel ?? null,
+    bean: { name, roaster, beanId: bean?.id ?? null, batchId,
+      roastDate: batch?.roastDate ?? null, roastLevel: batch?.roastLevel ?? null }
+  };
+}
+
+let shotGeneration = 0;
+let brewingSetup: { setup: ReturnType<typeof captureBrewSetup>; verified: boolean } | null = null;
 
 const live = new LiveMonitor(gateway.wsOrigin, {
   onDevices(devices) {
@@ -996,6 +1262,14 @@ const live = new LiveMonitor(gateway.wsOrigin, {
   },
 
   onShotStart() {
+    shotGeneration++;
+    state.replayResult = null;
+    const capture = { setup: captureBrewSetup(state.workflow), verified: false };
+    brewingSetup = capture;
+    void gateway.readWorkflow().then(workflow => {
+      capture.setup = captureBrewSetup(workflow);
+      capture.verified = true;
+    }).catch(() => { /* Keep the shot, omit its comparison if the read failed. */ });
     // A new shot supersedes whatever was awaiting a rating: keep the screen
     // about the cup in front of you.
     state.pending = null;
@@ -1017,28 +1291,37 @@ const live = new LiveMonitor(gateway.wsOrigin, {
     state.live = null;
     playShotChime();
     const curves = toCurves(shot);
-    const batch = activeBatch();
+    const setup = brewingSetup?.setup ?? captureBrewSetup(state.workflow);
+    const verified = brewingSetup?.verified ?? false;
+    brewingSetup = null;
     const record = newShotRecord(
-      `local-${shot.startedAt}`,
-      state.recipe,
-      {
-        ...currentBean(),
-        beanId: state.activeBeanId,
-        batchId: state.workflow?.context?.beanBatchId ?? null,
-        roastDate: batch?.roastDate ?? null,
-        roastLevel: batch?.roastLevel ?? null
-      },
+      `local-${shot.startedAt}`, setup.recipe, setup.bean,
       last(shot.samples)?.weightG ?? null,
       { ...curves }
     );
 
-    state.pending = { record, curves };
+    record.setupVerified = verified;
+    record.grinderModel = setup.grinderModel;
+    record.brewedProfile = setup.profile;
+    record.brewedSteps = setup.profile?.steps;
+    record.brewedContext = setup.context;
+    const generation = shotGeneration;
+    const previous = await store.identifyBag(record, state.records);
+    try {
+      const daily = await store.dailyRecipe(record.bean.batchId);
+      if (dailyView && dailyView.batch === record.bean.batchId) dailyView = {batch: dailyView.batch, recipe: daily};
+      if (daily) record.deferred = true;
+    } catch (err) { state.error = (err as Error).message; }
+    // Mark a quiet shot on the record itself so a reload cannot reopen it.
+    const saved = await store.saveShot(record);
+    if (!saved) state.error = translate('Could not save this shot. Try again.');
+    state.records = [record, ...state.records.filter(r => r.id !== record.id)];
+    if (generation !== shotGeneration) return;
+    if (record.deferred && saved) { render(); return; }
+    state.pending = { record, curves, previous };
     state.rating = { ...EMPTY_RATING };
     state.tab = 'brew';
     render();
-
-    // Save unrated so the shot is never lost if the tablet sleeps mid-rating.
-    await store.saveShot(record);
   },
 
 });
@@ -1047,7 +1330,11 @@ const live = new LiveMonitor(gateway.wsOrigin, {
  * The request, in one place, so a reconsider is the same request plus the
  * pushback — not a second, subtly different one.
  */
-function adviceRequest(record: ShotRecord, curves: ShotCurves, rebuttal?: string) {
+async function adviceRequest(record: ShotRecord, curves: ShotCurves, rebuttal?: string) {
+  const previous = state.pending?.record.id === record.id ? state.pending.previous : null;
+  const records = record.bean.batchId ? await store.bagHistory(record.bean.batchId, state.records) : state.records;
+  const history = dialInShots([record, ...records.filter(r => r.id !== record.id), ...(previous && !records.some(r => r.id === previous.id) ? [previous] : [])]);
+  const rating = history.find(r => r.id === record.id)?.rating ?? record.rating;
   const currentBatch = record.bean.name === currentBean().name ? activeBatch() : null;
 
   return {
@@ -1057,12 +1344,17 @@ function adviceRequest(record: ShotRecord, curves: ShotCurves, rebuttal?: string
       roastDate: record.bean.roastDate ?? currentBatch?.roastDate ?? null,
       roastLevel: record.bean.roastLevel ?? currentBatch?.roastLevel ?? null
     },
-    grinder: { name: state.settings.grinderName, range: state.settings.grinderRange },
+    grinder: { dial: state.settings.dial, name: state.settings.grinderName, range: state.settings.grinderRange },
     recipe: record.recipe,
     curves,
-    rating: record.rating,
+    rating,
+    tasteGoal: record.rating.tasteGoal ?? record.bagTasteGoal,
+    goalFit: isGoalFit(rating.comparison?.outcome) ? rating.comparison.outcome : history.find(r => r.id === record.id)?.bagGoalFit,
     finalYieldG: record.finalYieldG,
-    trail: trailNodes(record),
+    trail: buildTrail(history.filter(r => r.at <= record.at && sameCoffee(r.bean, record.bean))
+      .sort((a, b) => a.at - b.at).slice(-8).map(r => ({id: r.id, at: r.at, score: r.rating.score, recipe: r.recipe}))),
+    feedbackHistory: history.filter(r => r.at < record.at && sameCoffee(r.bean, record.bean) &&
+      r.rating.comparison && r.rating.comparison.outcome !== 'skip').slice(0, 6).reverse().map(r => describeRating(r.rating)),
     ...(rebuttal
       ? {
           rebuttal,
@@ -1133,11 +1425,14 @@ async function getAdvice(): Promise<void> {
   record.rating = { ...state.rating };
   record.deferred = false;
 
-  const prompt = buildPrompt(adviceRequest(record, curves));
-
   try {
+    const locks = await store.readBagLocks(record.bean.batchId);
+    const prompt = buildPrompt({ ...await adviceRequest(record, curves), locks });
+    // Keep the first-shot preference even if the tablet sleeps during the request.
+    if (record.firstForBag && record.rating.tasteGoal) await store.saveShot(record);
     const reply = await ask(prompt);
     const parsed = parseAdvice(reply, { shotDurationS: last(curves.elapsedS) });
+    if (parsed.ok) parsed.advice = respectLocks(fitAdviceToDial(parsed.advice, record.recipe.grind, state.settings.dial), locks);
 
     if (!parsed.ok) {
       state.adviceError = parsed.error;
@@ -1180,8 +1475,10 @@ async function reconsider(text: string): Promise<void> {
   const { record, curves } = state.pending;
 
   try {
-    const reply = await ask(buildPrompt(adviceRequest(record, curves, rebuttal)));
+    const locks = await store.readBagLocks(record.bean.batchId);
+    const reply = await ask(buildPrompt({ ...await adviceRequest(record, curves, rebuttal), locks }));
     const parsed = parseAdvice(reply, { shotDurationS: last(curves.elapsedS) });
+    if (parsed.ok) parsed.advice = respectLocks(fitAdviceToDial(parsed.advice, record.recipe.grind, state.settings.dial), locks);
 
     if (!parsed.ok) {
       state.adviceError = parsed.error;
@@ -1204,15 +1501,51 @@ async function reconsider(text: string): Promise<void> {
 }
 
 async function saveRatingWithoutAdvice(): Promise<void> {
-  if (!state.pending || state.rating.score === null || state.asking) return;
+  if (!state.pending || !isRated(state.rating) || state.asking) return;
   state.pending.record.rating = { ...state.rating };
   state.pending.record.deferred = false;
-  await store.saveShot(state.pending.record);
+  if (!await store.saveShot(state.pending.record)) {
+    state.adviceError = translate('Could not save this rating. Try again.');
+    render();
+    return;
+  }
   state.records = await store.readRecent();
   state.pending = null;
   state.rating = { ...EMPTY_RATING };
   state.adviceError = null;
   render();
+}
+
+async function setShotSkipped(record: ShotRecord, skipped: boolean, fromRating = false): Promise<void> {
+  if (state.busy || state.asking || state.reviewingShotId !== null || state.reconsidering) return;
+  const pending = state.pending;
+  const saved = { ...record, skipDialIn: skipped, deferred: skipped || record.deferred, rating: fromRating ? { ...state.rating } : record.rating };
+  state.busy = true;
+  render();
+  try {
+    if (!await store.saveShot(saved)) throw new Error(translate('Could not save. Try again.'));
+    state.records = [saved, ...state.records.filter(r => r.id !== record.id)].sort((a,b) => b.at - a.at);
+    if (state.pending === pending && pending) {
+      if (pending.record.id === record.id && skipped) {
+        state.pending = null;
+        state.rating = { ...EMPTY_RATING };
+      } else if (sameCoffee(pending.record.bean, record.bean) && record.at < pending.record.at) {
+        const previous = await store.identifyBag(pending.record, state.records);
+        if (state.pending === pending && pending.previous?.id !== previous?.id) {
+          pending.previous = previous;
+          delete state.rating.comparison;
+        }
+      }
+    }
+    if (skipped && state.lastAdvice?.base.record?.id === record.id) state.lastAdvice = null;
+    if (skipped && state.adviceBase?.record?.id === record.id) { state.advice = null; state.adviceBase = null; }
+    state.shotActionError = null;
+    state.adviceError = null;
+    state.storedRebuttalOpen = false;
+  } catch (err) {
+    if (fromRating) state.adviceError = (err as Error).message;
+    else state.shotActionError = (err as Error).message;
+  } finally { state.busy = false; render(); }
 }
 
 async function discardPendingShot(): Promise<void> {
@@ -1231,15 +1564,34 @@ async function discardPendingShot(): Promise<void> {
 }
 
 function bumpPendingGrind(delta: number): void {
-  const record = state.pending?.record;
-  if (!record || record.recipe.grind === null) return;
-  record.recipe = { ...record.recipe, grind: Number((record.recipe.grind + delta).toFixed(2)) };
+  const grind = state.pending?.record.recipe.grind;
+  if (grind == null) return;
+  correctPendingGrind(Number((grind + Math.sign(delta) * dialStep(state.settings.dial)).toFixed(10)));
   render();
+}
+
+function pendingComparison() {
+  const pending = state.pending;
+  return pending?.previous ? compareShot(pending.record, [pending.previous]) : null;
+}
+
+function correctPendingGrind(grind: number): void {
+  const record = state.pending?.record;
+  if (!record || !isSaneGrind(grind) || record.recipe.grind === grind) return;
+  record.recipe = { ...record.recipe, grind };
+  record.correctedGrind = grind;
+  delete state.rating.comparison;
+  // Keep the dial field mounted while typing, including its decimal separator.
+  const panel = root.querySelector<HTMLElement>('[data-shot-comparison]');
+  if (panel) panel.innerHTML = renderShotComparison(pendingComparison());
+  for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="save-rating"], [data-action="get-advice"]')) {
+    button.disabled = state.asking || !isRated(state.rating);
+  }
 }
 
 async function reviewStoredShot(id: string, objection?: string): Promise<void> {
   const record = state.records.find((candidate) => candidate.id === id);
-  if (!record) return;
+  if (!record || record.skipDialIn) return;
   // A request already running owns the screen, and its button is disabled;
   // the rest are user-fixable states, so say which one rather than returning
   // silently and leaving a button that looks alive but does nothing.
@@ -1259,8 +1611,10 @@ async function reviewStoredShot(id: string, objection?: string): Promise<void> {
   state.shotActionError = null;
   render();
   try {
-    const reply = await ask(buildPrompt(adviceRequest(record, record.curves!, objection?.trim() || undefined)));
+    const locks = await store.readBagLocks(record.bean.batchId);
+    const reply = await ask(buildPrompt({ ...await adviceRequest(record, record.curves!, objection?.trim() || undefined), locks }));
     const parsed = parseAdvice(reply, { shotDurationS: last(record.curves!.elapsedS) });
+    if (parsed.ok) parsed.advice = respectLocks(fitAdviceToDial(parsed.advice, record.recipe.grind, state.settings.dial), locks);
     if (!parsed.ok) {
       state.shotActionError = parsed.error;
     } else {
@@ -1300,9 +1654,34 @@ async function rateStoredShot(id: string, score: number): Promise<void> {
   render();
 }
 
+async function brewAgain(record: ShotRecord): Promise<void> {
+  if (state.busy || state.live || isRunningMachineState(state.machineState) || state.reviewingShotId !== null) return;
+  state.busy = true;
+  state.shotActionError = null;
+  state.replayResult = null;
+  render();
+  try {
+    const restored = await replayShot(gateway, record);
+    state.workflow = restored;
+    state.recipe = workflowToRecipe(restored);
+    state.lastApplied = null;
+    state.appliedNote = null;
+    state.lastAdvice = null;
+    if (state.selectedShotId === record.id) state.replayResult = { id: record.id, summary: replaySummary(restored) };
+    void refreshActiveBeanContext();
+  } catch (cause) {
+    const dial = record.recipe.grind;
+    if (state.selectedShotId === record.id) state.shotActionError = (cause as Error).message + (dial == null ? '' : ' · ' + translate('Recorded grind') + ' ' + dial);
+    void refreshWorkflow();
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
 async function applyStoredAdvice(id: string): Promise<void> {
   const record = state.records.find((candidate) => candidate.id === id);
-  if (!record?.advice?.full) return;
+  if (record?.skipDialIn || !record?.advice?.full) return;
   await applyAdviceResult(record.advice.full, { recipe: record.recipe, record, starting: false });
 }
 
@@ -1404,42 +1783,75 @@ async function push(patch: WorkflowPatch, before: WorkflowWire, remember = true)
 async function applyAdviceResult(source: Advice, base: AdviceBase): Promise<void> {
   if (!state.workflow || state.busy) return;
 
-  const before = state.workflow;
   state.busy = true;
+  state.appliedNote = null;
   state.error = null;
   state.shotActionError = null;
   render();
 
   try {
     const { record, starter } = base;
-    const bean = record?.bean ?? starter?.bean;
-    const { updated, patch, profileId, accepted } = await applyToWorkflow(
-      gateway, source, base.recipe, before, bean?.name ?? currentBean().name
+    const sourceBean = record?.bean ?? starter?.bean;
+    const before = await gateway.readWorkflow();
+    const sameBag = !sourceBean?.batchId || sourceBean.batchId === before.context?.beanBatchId;
+    const bean = sameBag ? sourceBean : { name: before.context?.coffeeName, roaster: before.context?.coffeeRoaster, beanId: null };
+    const locks = await store.readBagLocks(before.context?.beanBatchId);
+    const { expectedProfile, expectedGrind, patch, profileId, accepted } = await applyToWorkflow(
+      gateway, source, base.recipe, before, bean?.name ?? currentBean().name, state.settings.dial, locks
     );
     if (source.profile.action === 'create') state.profiles = null;
-    // A kept workflow may contain an edited curve with no library ID.
-    const profileSnapshot = profileId ? undefined : updated.profile;
-    state.workflow = updated;
-    state.recipe = workflowToRecipe(updated);
     state.lastApplied = Object.keys(patch).length ? { before, patch } : null;
-    state.appliedNote = describeApplied(accepted,
-      source.profile.action === 'keep' ? null : updated.profile?.title ?? null, base.starting);
-    state.lastAdvice = { advice: source, base };
+    // The PUT can succeed while a field is dropped. Read independently before recording success.
+    const updated = await gateway.readWorkflow().catch(cause => {
+      throw new Error(`${translate('Could not verify saved workflow')}. ${(cause as Error).message}`);
+    });
+    const recipe = workflowToRecipe(updated);
+    state.workflow = updated;
+    state.recipe = recipe;
+    let summary = appliedSummary(updated.profile, updated.context?.grinderSetting);
+    try {
+      verifyProfile(expectedProfile, updated.profile);
+      if (locks.doseG !== undefined && updated.context?.targetDoseWeight !== locks.doseG)
+        throw new Error(translate('Dose') + ' · ' + translate('Expected') + ' ' + locks.doseG + ' g · ' + translate('Read back') + ' ' + (updated.context?.targetDoseWeight ?? '—'));
+      if (Object.keys(locks).length) summary += '  ·  ' + translate('Fixed for this bag') + ' · ' + fixedSettings(locks);
+      const fields = base.starting ? [...accepted.changes, ...accepted.held] : accepted.changes;
+      for (const change of fields) {
+        if (change.field === 'profileTitle' || change.field === 'grind') continue;
+        const value = recipe[change.field];
+        if (value === null || fieldChanged(change.field, value, change.to)) {
+          throw new Error(`${translate(change.label)} · ${translate('Expected')} ${formatValue(change.field, change.to)} · ${translate('Read back')} ${formatValue(change.field, value)}`);
+        }
+        summary += `  ·  ${translate(change.label)} ${formatValue(change.field, value)}`;
+      }
+      verifyGrinder(expectedGrind == null ? before.context?.grinderSetting : String(expectedGrind), updated.context?.grinderSetting);
+    } catch (cause) {
+      throw new Error(`${(cause as Error).message}. ${summary}`);
+    }
+    const profileSnapshot = profileId ? undefined : updated.profile;
 
     if (record) {
       const fields = accepted.changes.map(change => change.field);
       if (source.profile.action !== 'keep') fields.push('profileTitle');
       const latest = state.records.find(shot => shot.id === record.id) ?? record;
-      const saved = { ...latest, applied: [...new Set(fields)], appliedRecipe: state.recipe,
+      const saved = { ...latest, applied: [...new Set(fields)], appliedRecipe: recipe,
         appliedProfileId: profileId, appliedProfile: profileSnapshot };
       if (!await store.saveShot(saved)) throw new Error('The workflow was applied, but its shot record could not be saved.');
       state.records = await store.readRecent();
     }
-    const beanId = bean?.beanId ?? starter?.beanId ??
+    const beanId = bean?.beanId ?? (sameBag ? starter?.beanId : null) ??
       state.beans?.find(candidate => candidate.name === bean?.name && candidate.roaster === bean?.roaster)?.id;
-    if (beanId && !await store.saveBeanDialIn(beanId, { recipe: state.recipe, profileId, profile: profileSnapshot })) {
+    if (beanId && !await store.saveBeanDialIn(beanId, { recipe, profileId, profile: profileSnapshot, batchId: updated.context?.beanBatchId })) {
       throw new Error('The workflow was applied, but its dial-in could not be saved for this bean.');
     }
+
+    if (beanId) {
+      const saved = await store.readBeanDialIn(beanId);
+      if (!saved || saved.profileId !== profileId || saved.recipe.profileTitle !== recipe.profileTitle ||
+          saved.recipe.grind !== recipe.grind || (locks.doseG !== undefined && saved.recipe.doseG !== locks.doseG)) throw new Error(`${translate('Bean dial-in could not be verified')}. ${summary}`);
+      if (!profileId) verifyProfile(updated.profile, saved.profile);
+    }
+    state.appliedNote = summary;
+    state.lastAdvice = { advice: source, base };
 
     // Applying is the end of this screen's job — the change is on the machine
     // and the next thing to do is pull a shot. Leaving the card up with no way
@@ -1495,7 +1907,11 @@ async function bump(field: keyof Recipe, delta: number): Promise<void> {
 
   if (typeof current !== 'number') return;
 
-  const diff = diffRecipe(state.recipe, { [field]: Number((current + delta).toFixed(2)) });
+  if (field === 'grind' && delta !== 0) {
+    delta = Math.sign(delta) * dialStep(state.settings.dial) * (state.settings.dial?.finer === 'higher' ? -1 : 1);
+    if (!isSaneGrind(current + delta)) return;
+  }
+  const diff = diffRecipe(state.recipe, { [field]: Number((current + delta).toFixed(10)) });
   if (diff.changes.length === 0) return;
 
   const before = state.workflow;
@@ -1557,6 +1973,29 @@ async function useProfile(id: string): Promise<void> {
   }
 }
 
+async function restoreDailyBag(batch: string): Promise<boolean> {
+  const recipe = await store.dailyRecipe(batch);
+  if (!recipe) return false;
+  if (state.live || isRunningMachineState(state.machineState)) throw new Error(translate('Wait until the machine is idle.'));
+  const workflow = await restoreSetup(gateway, recipe.setup);
+  state.workflow = workflow;
+  state.recipe = workflowToRecipe(workflow);
+  state.appliedNote = null;
+  state.lastApplied = null;
+  dailyView = {batch, recipe};
+  return true;
+}
+
+async function selectFromLibrary(id: string, select: (id: string) => Promise<void>): Promise<void> {
+  if (!id || state.busy || state.live || isRunningMachineState(state.machineState)) return;
+  state.busy = true;
+  state.error = null;
+  render();
+  try { await select(id); }
+  catch (err) { state.error = (err as Error).message; }
+  finally { state.busy = false; render(); }
+}
+
 async function useBean(id: string): Promise<void> {
   const bean = (state.beans ?? []).find((b) => b.id === id);
   if (!bean || !state.workflow) return;
@@ -1582,10 +2021,18 @@ async function useBean(id: string): Promise<void> {
   // Restore the last proven setup for this coffee. The classic skin treats a
   // bean as a dial-in preset, not just a label, so selecting one must bring
   // back its grind, dose, yield and profile where that profile still exists.
-  const saved = (newest?.id
-    ? state.records.find((record) => record.bean.batchId === newest.id)
-    : null) ?? state.records.find((record) => record.bean.beanId === id || (record.bean.beanId === undefined && record.bean.name === bean.name)) ?? null;
-  const preset = await store.readBeanDialIn(id);
+  if (newest?.id && await restoreDailyBag(newest.id)) return;
+  const hasOtherBags = !!newest?.id && (state.batches ?? []).some(b => b.id !== newest.id);
+  const saved = newest?.id ? state.records.find(record => !record.skipDialIn && record.bean.batchId === newest.id) :
+    state.records.find(record => !record.skipDialIn && record.bean.beanId === id);
+  const bagStart = newest?.id ? await store.readBagStart(newest.id) : null;
+  if (bagStart && !saved && newest?.id && !(await store.bagHistory(newest.id, state.records)).length) {
+    await push({ ...bagStart.setup, context: { ...bagStart.setup.context, coffeeName: bean.name, coffeeRoaster: bean.roaster, beanBatchId: newest.id } }, state.workflow);
+    return;
+  }
+  const beanPreset = await store.readBeanDialIn(id);
+  const preset = beanPreset?.batchId ? (beanPreset.batchId === newest?.id ? beanPreset : null)
+    : hasOtherBags || bagStart ? null : beanPreset;
   const savedRecipe = preset?.recipe ?? saved?.appliedRecipe ?? saved?.recipe ?? null;
   let savedProfile: WorkflowPatch['profile'];
   if (savedRecipe?.profileTitle) {
@@ -1630,7 +2077,12 @@ async function useBean(id: string): Promise<void> {
 
 async function useBatch(id: string): Promise<void> {
   if (!state.workflow) return;
-  await push({ context: { beanBatchId: id } }, state.workflow);
+  try {
+    if (await restoreDailyBag(id)) return;
+    const start = await store.readBagStart(id);
+    const setup = start && !(await store.hasShotForBag(id, state.records)) ? start.setup : {};
+    await push({ ...setup, context: { ...setup.context, beanBatchId: id } }, state.workflow);
+  } catch (cause) { state.error = (cause as Error).message; }
   render();
 }
 
@@ -1657,19 +2109,22 @@ async function requestStarterAdvice(): Promise<void> {
       roastDate: batch.roastDate ?? null,
       roastLevel: batch.roastLevel ?? null
     };
+    const locks = await store.readBagLocks(batch.id);
     const prompt = buildStarterPrompt({
+      locks,
       bean: {
         name: bean.name,
         roaster: bean.roaster,
         roastDate: batch.roastDate ?? null,
         roastLevel: batch.roastLevel ?? null
       },
-      grinder: { name: state.settings.grinderName || null, range: state.settings.grinderRange || null },
+      grinder: { dial: state.settings.dial, name: state.settings.grinderName || null, range: state.settings.grinderRange || null },
       recipe: state.recipe,
       profileTitles: profiles.map((entry) => entry.profile.title ?? '').filter(Boolean)
     });
     const reply = await ask(prompt);
     const parsed = parseAdvice(reply, {});
+    if (parsed.ok) parsed.advice = respectLocks(fitAdviceToDial(parsed.advice, state.recipe.grind, state.settings.dial), locks);
     if (!parsed.ok) throw new Error(parsed.error);
     state.advice = parsed.advice;
     state.adviceBase = { recipe: state.recipe, starter: { beanId, bean: beanContext }, starting: true };
@@ -1831,7 +2286,9 @@ function settingsFromForm(form: HTMLFormElement): CremaSettings {
     model: str('model'),
     baseUrl: str('baseUrl'),
     grinderName: str('grinderName'),
-    grinderRange: str('grinderRange')
+    grinderRange: str('grinderRange'),
+    dial: { mode: str('dialMode') === 'clicks' ? 'clicks' : 'stepless', finer: str('dialFiner') === 'higher' ? 'higher' : 'lower',
+      clickSize: Number(str('clickSize')) >= 0.0001 && Number(str('clickSize')) <= 100 ? Number(str('clickSize')) : state.settings.dial?.clickSize ?? defaultDial.clickSize }
   };
 }
 
@@ -1864,9 +2321,11 @@ function saveSetup(form: HTMLFormElement, navigate = false): void {
  * and a reinstall clears it — which is how a configured grinder and provider
  * address vanished without anyone touching them. The key is never mirrored.
  */
+let mirrorWrite = Promise.resolve(true);
 function mirrorSettings(): Promise<boolean> {
-  const { provider, model, baseUrl, grinderName, grinderRange, theme } = state.settings;
-  return store.saveSettingsMirror({ provider, model, baseUrl, grinderName, grinderRange, theme });
+  const { provider, model, baseUrl, grinderName, grinderRange, dial, theme } = state.settings;
+  mirrorWrite = mirrorWrite.then(() => store.saveSettingsMirror({ provider, model, baseUrl, grinderName, grinderRange, dial, theme }));
+  return mirrorWrite;
 }
 
 /**
@@ -1889,6 +2348,7 @@ async function hydrateSettings(): Promise<void> {
     baseUrl: current.baseUrl || mirror.baseUrl || '',
     grinderName: current.grinderName || mirror.grinderName || '',
     grinderRange: current.grinderRange || mirror.grinderRange || '',
+    dial: current.dial ?? ((!current.grinderName || current.grinderName === mirror.grinderName) && validDial(mirror.dial) ? mirror.dial : undefined),
     theme: current.theme === 'dark' && mirror.theme === 'light' ? 'light' as const : current.theme
   };
 
@@ -1917,7 +2377,7 @@ function refreshSetupChrome(): void {
   const pill = root.querySelector<HTMLElement>('.setup-intro .pill');
   if (pill) {
     pill.className = `pill ${ready ? 'ok' : 'off'}`;
-    pill.textContent = ready ? 'ready' : 'needs a key';
+    pill.textContent = translate(ready ? 'ready' : 'needs a key');
   }
 
   const dot = root.querySelector<HTMLElement>('.tab[data-tab="setup"] .dot');
@@ -1928,17 +2388,20 @@ function refreshSetupChrome(): void {
 
   const feedback = root.querySelector<HTMLElement>('.setup-feedback');
   if (!feedback) return;
-  feedback.innerHTML = state.storageBlocked
-    ? '<span class="saved warn">This browser blocked storage, so settings will not persist.</span>'
-    : state.settingsSaved
-      ? '<span class="saved">✓ Saved</span>'
-      : '';
+  feedback.textContent = '';
+  if (state.storageBlocked || state.settingsSaved) {
+    const message = document.createElement('span');
+    message.className = state.storageBlocked ? 'saved warn' : 'saved';
+    message.textContent = translate(state.storageBlocked ? 'This browser blocked storage, so settings will not persist.' : '✓ Saved');
+    feedback.appendChild(message);
+  }
 }
 
 function autosaveSetup(form: HTMLFormElement): void {
   state.settings = settingsFromForm(form);
   state.storageBlocked = !saveSettings(state.settings);
   state.settingsSaved = !state.storageBlocked;
+  void mirrorSettings();
   refreshSetupChrome();
 
   if (savedNoticeTimer !== null) clearTimeout(savedNoticeTimer);
@@ -2113,13 +2576,41 @@ root.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'taste-goal' && state.pending?.record.firstForBag) {
+    const goal = target.dataset['value'];
+    if (isTasteGoal(goal)) {
+      state.rating.tasteGoal = state.rating.tasteGoal === goal ? undefined : goal;
+      render();
+    }
+    return;
+  }
+
   if (action === 'get-advice') {
     void getAdvice();
     return;
   }
 
+  if (action === 'skip-dial-in' && state.pending) {
+    void setShotSkipped(state.pending.record, true, true);
+    return;
+  }
+  if (action === 'toggle-shot-dial-in') {
+    const record = state.records.find(r => r.id === target.dataset['id'] && r.id === state.selectedShotId);
+    if (record) void setShotSkipped(record, !record.skipDialIn);
+    return;
+  }
   if (action === 'save-rating') {
     void saveRatingWithoutAdvice();
+    return;
+  }
+
+  if (action === 'compare-outcome' && state.pending) {
+    const comparison = pendingComparison();
+    const value = target.dataset['value'] as Outcome;
+    if (comparison && Object.prototype.hasOwnProperty.call(comparisonQuestion(comparison.goal).choices, value)) {
+      state.rating = { ...state.rating, comparison: { ...comparison, outcome: value } };
+      render();
+    }
     return;
   }
 
@@ -2162,7 +2653,7 @@ root.addEventListener('click', (event) => {
 
   if (action === 'use-bean') {
     state.deleteArmedBeanId = null;
-    void useBean(target.dataset['id'] ?? '');
+    void selectFromLibrary(target.dataset['id'] ?? '', useBean);
     return;
   }
 
@@ -2283,7 +2774,7 @@ root.addEventListener('click', (event) => {
   }
 
   if (action === 'use-batch') {
-    void useBatch(target.dataset['id'] ?? '');
+    void selectFromLibrary(target.dataset['id'] ?? '', useBatch);
     return;
   }
 
@@ -2318,6 +2809,8 @@ root.addEventListener('click', (event) => {
     const id = target.dataset['id'] ?? '';
     // Tapping the open shot closes it, so the list is never stuck expanded.
     state.selectedShotId = state.selectedShotId === id ? null : id;
+    state.replayResult = null;
+    state.comparingBest = false;
     state.comparisonOffset = 0;
     state.storedRebuttalOpen = false;
     state.storedRebuttalText = '';
@@ -2346,6 +2839,7 @@ root.addEventListener('click', (event) => {
     if (count < 2) return;
     state.selectedShotId = null;
     state.historyTrailOffset = (state.historyTrailOffset + 1) % count;
+    state.comparingBest = false;
     state.comparisonOffset = 0;
     render();
     return;
@@ -2381,6 +2875,77 @@ root.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'daily-pending' && state.pending?.record.bean.batchId) {
+    void chooseDailyRecipe(state.pending.record.bean.batchId, {...state.pending.record, rating: {...state.rating}}, true);
+    return;
+  }
+  if (action === 'daily-shot') {
+    const shot = state.records.find(r => r.id === state.selectedShotId && r.id === target.dataset['id']);
+    if (shot?.bean.batchId) void chooseDailyRecipe(shot.bean.batchId, shot);
+    return;
+  }
+  if (action === 'resume-bag' && dailyView?.recipe) {
+    void chooseDailyRecipe(dailyView.batch);
+    return;
+  }
+  if (action === 'keep-best') {
+    const record = state.records.find(r => r.id === target.dataset['id']);
+    if (record) void keepBestShot(record);
+    return;
+  }
+
+  if (action === 'another-bag-best' && bagOffer && bagOffer.sources.length && !state.busy) {
+    bagOffer.index = (bagOffer.index + 1) % bagOffer.sources.length;
+    bagOffer.message = '';
+    render();
+    return;
+  }
+  if (action === 'use-bag-start' || action === 'start-fresh') {
+    void chooseBagStart(action === 'use-bag-start');
+    return;
+  }
+  if (action === 'fixed-doseG' || action === 'fixed-grind') {
+    void toggleLock(action === 'fixed-grind' ? 'grind' : 'doseG');
+    return;
+  }
+  if (action === 'retry-locks') { lockView = null; render(); return; }
+  if (action === 'bag-recap') {
+    const batch = activeBatch()?.id;
+    if (!batch) return;
+    const view: NonNullable<typeof recap> = {batch, history: null, cursor: 0};
+    recap = view;
+    render();
+    void store.bagHistory(batch, state.records).then(history => {
+      if (recap === view) { view.history = dialInShots(history); render(); }
+    });
+    return;
+  }
+  if (action === 'close-recap') { recap = null; render(); return; }
+  if ((action === 'recap-older' || action === 'recap-newer') && recap?.history) {
+    recap.cursor += action === 'recap-older' ? 1 : -1;
+    render();
+    return;
+  }
+  if (action === 'replay-best' || action === 'replay-recap') {
+    const record = action === 'replay-best' ? bestView.shot : recap?.history?.find(r => r.id === target.dataset['id']);
+    if (!record || record.id !== target.dataset['id'] || record.bean.batchId !== activeBatch()?.id || state.busy) return;
+    if (!state.records.some(r => r.id === record.id)) state.records.push(record);
+    state.selectedShotId = record.id;
+    state.tab = 'shots';
+    state.deleteArmedShotId = null;
+    state.storedRebuttalOpen = false;
+    state.comparingBest = false;
+    state.comparisonOffset = 0;
+    void brewAgain(record).then(() => root.querySelector('.shot-detail-wrap')?.scrollIntoView({ block: 'start' }));
+    return;
+  }
+
+  if (action === 'replay-shot') {
+    const record = state.records.find(r => r.id === target.dataset['id']);
+    if (record) void brewAgain(record);
+    return;
+  }
+
   if (action === 'apply-stored') {
     void applyStoredAdvice(target.dataset['id'] ?? '');
     return;
@@ -2398,6 +2963,12 @@ root.addEventListener('click', (event) => {
 
   if (action === 'expand-graph') {
     state.chartExpanded = true;
+    render();
+    return;
+  }
+
+  if (action === 'compare-best') {
+    state.comparingBest = !state.comparingBest;
     render();
     return;
   }
@@ -2446,7 +3017,7 @@ root.addEventListener('click', (event) => {
     // that as the advice card, right here — the strip says "Details", and
     // being thrown onto a different tab showing a shot you did not ask for is
     // not what that word promises.
-    const record = state.records.find((candidate) => candidate.advice?.full);
+    const record = state.records.find((candidate) => !candidate.skipDialIn && candidate.advice?.full);
     if (record?.advice?.full) {
       state.advice = record.advice.full;
       state.adviceBase = { recipe: record.recipe, record, starting: false };
@@ -2457,7 +3028,7 @@ root.addEventListener('click', (event) => {
 
     // A record from before full advice was stored has only a summary, so the
     // shot itself is the most that can be shown.
-    const older = state.records.find((candidate) => candidate.advice !== null);
+    const older = state.records.find((candidate) => !candidate.skipDialIn && candidate.advice !== null);
     if (older) {
       state.selectedShotId = older.id;
       state.tab = 'shots';
@@ -2531,7 +3102,7 @@ async function setGrind(raw: string): Promise<void> {
   const trimmed = raw.trim();
   if (trimmed === '') return;
 
-  const value = snapGrind(Number(trimmed));
+  const value = Number(trimmed);
   if (!isSaneGrind(value)) return;
 
   const diff = diffRecipe(state.recipe, { grind: value });
@@ -2547,6 +3118,17 @@ root.addEventListener('change', (event) => {
   const el = event.target as HTMLInputElement;
   if (el.dataset && el.dataset['action'] === 'set-grind') {
     void setGrind(el.value);
+    return;
+  }
+
+  if (el.dataset['action'] === 'actual-grind') {
+    if (state.pending) el.value = String(state.pending.record.recipe.grind ?? '');
+    return;
+  }
+  if (el.dataset['action'] === 'change-language') {
+    state.settings = { ...state.settings, language: el.value };
+    state.storageBlocked = !saveSettings(state.settings);
+    render();
     return;
   }
 
@@ -2594,7 +3176,12 @@ root.addEventListener('change', (event) => {
 
   // Settings save themselves as each field is left.
   const form = el.closest<HTMLFormElement>('form[data-action="save-setup"]');
-  if (form) autosaveSetup(form);
+  if (form) {
+    const clickField = form.querySelector<HTMLElement>('[data-click-field]');
+    if (clickField) clickField.hidden = form.querySelector<HTMLSelectElement>('[name=dialMode]')?.value !== 'clicks';
+    if (el.name === 'clickSize' && el instanceof HTMLInputElement && !el.reportValidity()) return;
+    autosaveSetup(form);
+  }
 });
 
 root.addEventListener('input', (event) => {
@@ -2611,6 +3198,10 @@ root.addEventListener('input', (event) => {
   }
 
   const input = event.target as HTMLInputElement;
+  if (input.dataset['action'] === 'actual-grind') {
+    if (input.value.trim()) correctPendingGrind(input.valueAsNumber);
+    return;
+  }
   if (input.dataset['action'] !== 'filter-profiles') return;
 
   // The body is replaced on render, so focus and caret must be restored or
@@ -2668,14 +3259,17 @@ void gateway.readMachineState().then((snapshot) => {
   render();
 }).catch(() => {});
 void hydrateSettings();
-void store.readRecent().then((records) => {
+void store.readRecent().then(async (records) => {
+  if (shotGeneration !== 0) return;
   state.records = records;
 
   // Reopen an unrated shot so a reload or a slept tablet does not silently
   // lose the cup you were about to rate.
   const latest = records[0];
-  if (latest && needsRating(latest)) {
-    state.pending = { record: latest, curves: latest.curves! };
+  if (latest && needsRating(latest) && !await store.dailyRecipe(latest.bean.batchId).catch(() => null)) {
+    const previous = await store.identifyBag(latest, records);
+    if (shotGeneration !== 0) return;
+    state.pending = { record: latest, curves: latest.curves!, previous };
     state.rating = { ...latest.rating };
   }
 

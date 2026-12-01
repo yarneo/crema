@@ -109,6 +109,24 @@ provider (see [Choosing a provider](#choosing-a-provider)).
 4. **Run the setup wizard.** On first launch Crema asks for two things — your grinder
    and your AI provider + key. That's it. Pull a shot.
 
+## Interface language
+
+Classic follows the language selected in de1app. Decaid initially follows the device language. Choose **Settings → Appearance → Language** to override it on that device.
+
+Both skins use an offline catalog for navigation, machine controls, recipe fields and tasting feedback. French and Spanish also cover many Crema-specific actions and messages. Missing translations appear in English. Bean names, saved profiles and the advisor’s own text retain their original wording.
+
+The shared catalog lives in `skin/Crema/ai/translations.json`. Its machine terminology is adapted from Decent Espresso’s human-translated CSV, © 2025–2026 Decent Espresso, GPL-3.0-or-later. The `arb` and `heb` columns supply display forms for classic Android tablets. [Upstream translation CSV](https://github.com/decentespresso/streamline-js/blob/e9c08d532d1ea2aa2ce85f190b96be193f890261/src/ui/de1%20gui%20translation%20-%20Sheet1.csv)
+
+## What's new in v1.2.0
+
+Crema can now remember how you like each bag on Classic Tcl and Decaid.
+
+- Pick a shot as your best for the bag, overlay a later shot’s curves, and see what changed. Replay a shot using its recorded recipe and grinder setting.
+- Choose a taste goal for a new bag. After a later shot, rate whether the change helped. The advisor can use that feedback next time.
+- Set up a clicked or stepless grinder, including the size of a click and which way is finer. Lock dose or grind independently for each bag. After Apply, see the saved profile, Pour pressure ceiling and grinder setting.
+- Tap **This bag is dialed in** to make a shot your daily recipe. Selecting that bag restores the recipe and shows the grinder setting. Shots keep logging quietly until you tap **Dial in again**. Your saved best is a separate choice.
+- Open another bag of the same coffee and start fresh or use the previous bag’s best shot as a starting point. Each bag keeps its own history.
+
 ## What's new in v1.1.3
 
 Both skins now save the AI profile and recommended grind together. A flow step with a recommended pressure ceiling saves that ceiling as a DE1 step limiter.

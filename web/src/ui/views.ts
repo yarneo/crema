@@ -6,7 +6,12 @@
  * Every view here takes data and returns markup. Nothing fetches.
  */
 
-import { formatGrind } from '../domain/grind.ts';
+import type { ShotRecord } from '../store.ts';
+import { replaySummary, recordedDial } from '../domain/replay.ts';
+import { grinderInstruction } from '../advice/readback.ts';
+import { compareShot, changeText, comparisonQuestion, type ShotChange, type ShotComparison } from '../domain/shot-comparison.ts';
+import { languages, translate } from './i18n.ts';
+import { formatGrind, defaultDial, dialMove, type GrinderDial } from '../domain/grind.ts';
 import { KNOWN_MODELS, defaultModel, type ProviderId } from '../advice/provider.ts';
 import { formatValue, type FieldChange, type Recipe, type RecipeDiff, type RecipeField } from '../domain/recipe.ts';
 import { DIALED_IN_SCORE, type TrailNode } from '../domain/trail.ts';
@@ -15,12 +20,16 @@ import { stepTargetOf } from '../domain/profile-edit.ts';
 import type { EvidenceWindow } from '../advice/schema.ts';
 import type { FlowPhases } from '../advice/phases.ts';
 import { stallVerdict } from '../advice/phases.ts';
-import { RATING_QUESTIONS, SCORES, type Rating } from '../domain/rating.ts';
+import { ratedObservation, isRated, tasteGoals, RATING_QUESTIONS, SCORES, type Rating } from '../domain/rating.ts';
 
 const escape = (value: unknown): string =>
   String(value ?? '').replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!
   );
+
+export { escape as escapeHtml };
+
+const t = (english: string): string => escape(translate(english));
 
 // ---------------------------------------------------------------------------
 // Status strip
@@ -60,7 +69,7 @@ export interface StatusModel {
  */
 export function renderStatus(model: StatusModel): string {
   const gateway = model.gatewayOnline ? 'Decaid ready' : 'Decaid offline';
-  const machine = model.machineConnected ? `Machine · ${model.machineState ?? 'connected'}` : 'Connect machine';
+  const machine = model.machineConnected ? `Machine · ${model.machineState ?? 'connected'}` : translate('Connect machine');
   const scale = model.scaleConnected ? 'Scale · tare' : 'Connect scale';
   const asleep = model.machineState === 'sleeping';
 
@@ -74,16 +83,16 @@ export function renderStatus(model: StatusModel): string {
     <div class="statusbar${model.compact ? ' statusbar--compact' : ''}">
       <span class="wordmark">Crema</span>
       <div class="water-readout">
-        <span>water</span>
+        <span>${t('water')}</span>
         <b data-live-water>${escape(model.waterLevelMm === null ? '—' : `${Math.round(model.waterLevelMm)} mm`)}</b>
-        <small>${escape(gateway)}</small>
+        <small>${t(gateway)}</small>
       </div>
       <div class="header-utilities">
-        <div class="connection-controls" aria-label="Device connections">
+        <div class="connection-controls" aria-label="${t('Device connections')}">
           <button class="connection-pill ${model.machineConnected ? 'on' : 'off'}" data-action="device-control" data-device="machine" ${model.deviceBusy ? 'disabled' : ''}>${escape(machine)}</button>
-          <button class="connection-pill ${model.scaleConnected ? 'on' : 'off'}" data-action="device-control" data-device="scale" ${model.deviceBusy ? 'disabled' : ''}>${escape(scale)}</button>
+          <button class="connection-pill ${model.scaleConnected ? 'on' : 'off'}" data-action="device-control" data-device="scale" ${model.deviceBusy ? 'disabled' : ''}>${t(scale)}</button>
         </div>
-        <button class="statlink sleep-control" data-action="machine" data-state="${asleep ? 'idle' : 'sleeping'}" ${model.machineConnected && !model.busy ? '' : 'disabled'}>${asleep ? 'Wake' : 'Sleep'}</button>
+        <button class="statlink sleep-control" data-action="machine" data-state="${asleep ? 'idle' : 'sleeping'}" ${model.machineConnected && !model.busy ? '' : 'disabled'}>${t(asleep ? 'Wake' : 'Sleep')}</button>
         ${exit}
       </div>
       <span class="sr-only" data-live-scale>${escape(model.scaleG === null ? '—' : `${model.scaleG.toFixed(1)} g`)}</span>
@@ -112,9 +121,9 @@ export function daysOffRoast(roastDate: string | null, now = Date.now()): number
 export function renderBean(bean: BeanModel): string {
   const age = daysOffRoast(bean.roastDate);
   return `
-    <button class="bean brew-jump" type="button" data-action="open-beans" aria-label="Open beans and grind">
-      <span class="label">Bean</span>
-      <span class="bean-title" role="heading" aria-level="1">${escape(bean.name ?? 'No bean selected')}</span>
+    <button class="bean brew-jump" type="button" data-action="open-beans" aria-label="${t('Open beans and grind')}">
+      <span class="label">${t('Bean')}</span>
+      <span class="bean-title" role="heading" aria-level="1">${escape(bean.name ?? translate('No bean selected'))}</span>
       <span class="bean-meta">
         ${bean.roaster ? `<span>${escape(bean.roaster)}</span>` : ''}
         ${age === null ? '' : `<span>${age} ${age === 1 ? 'day' : 'days'} off roast</span>`}
@@ -129,20 +138,20 @@ function cell(label: string, valueHtml: string, field?: string, step?: number, a
   const controls =
     field === undefined
       ? ''
-      : `<button class="step" data-action="dec" data-field="${field}" data-step="${step}" aria-label="decrease ${label}">−</button>
-         <button class="step" data-action="inc" data-field="${field}" data-step="${step}" aria-label="increase ${label}">+</button>`;
+      : `<button class="step" data-action="dec" data-field="${field}" data-step="${step}" aria-label="${t('decrease')} ${t(label)}">−</button>
+         <button class="step" data-action="inc" data-field="${field}" data-step="${step}" aria-label="${t('increase')} ${t(label)}">+</button>`;
   const [dec, inc] = controls ? controls.split('\n         ') : ['', ''];
   const tag = action ? 'button' : 'div';
   const rowTag = action ? 'span' : 'div';
   return `
     <${tag} class="cell${action ? ' recipe-jump' : ''}"${action ? ` type="button" data-action="${action}"` : ''}>
-      <span class="label">${escape(label)}</span>
+      <span class="label">${t(label)}</span>
       <${rowTag} class="row">${dec ?? ''}<span class="value${field ? '' : ' text'}">${valueHtml}</span>${inc ?? ''}</${rowTag}>
     </${tag}>`;
 }
 
 export function renderRecipe(recipe: Recipe): string {
-  const grind = recipe.grind === null ? 'Not set' : formatGrind(recipe.grind);
+  const grind = recipe.grind === null ? translate('Not set') : formatGrind(recipe.grind);
   return `
     <div class="recipe">
       <div class="recipe-summary">
@@ -156,14 +165,14 @@ export function renderRecipe(recipe: Recipe): string {
         <span class="ratio">${escape(ratioOf(recipe))}</span>
       </div>
       <div class="grind-card">
-        <button class="grind-jump" type="button" data-action="open-beans" aria-label="Open beans and grind">
-          <span class="label">Grind setting</span>
+        <button class="grind-jump" type="button" data-action="open-beans" aria-label="${t('Open beans and grind')}">
+          <span class="label">${t('Grind setting')}</span>
           <strong class="${recipe.grind === null ? 'unset' : ''}">${escape(grind)}</strong>
         </button>
         <div class="grind-actions">
-          <button data-action="dec" data-field="grind" data-step="0.05" aria-label="grind finer">finer</button>
+          <button data-action="dec" data-field="grind" data-step="0.05" aria-label="${t('grind finer')}">${t('finer')}</button>
           <span>‹</span><span>›</span>
-          <button data-action="inc" data-field="grind" data-step="0.05" aria-label="grind coarser">coarser</button>
+          <button data-action="inc" data-field="grind" data-step="0.05" aria-label="${t('grind coarser')}">${t('coarser')}</button>
         </div>
       </div>
     </div>`;
@@ -174,6 +183,8 @@ export function renderRecipe(recipe: Recipe): string {
 // ---------------------------------------------------------------------------
 
 export interface AdviceModel {
+  fixed?: string;
+  dial?: GrinderDial;
   diagnosis: string;
   confidence: string;
   diff: RecipeDiff;
@@ -202,13 +213,13 @@ export interface AdviceModel {
  * change in display order leads. Null when nothing changed, so the card can
  * say so instead of showing an empty hero.
  */
-export function leadChange(diff: RecipeDiff): { verb: string; value: string; detail: string } | null {
+export function leadChange(diff: RecipeDiff, dial?: GrinderDial): { verb: string; value: string; detail: string } | null {
   const change = diff.changes.find((c) => c.field === 'grind') ?? diff.changes[0];
   if (!change) return null;
 
   if (change.field === 'grind' && typeof change.from === 'number' && typeof change.to === 'number') {
     return {
-      verb: change.to < change.from ? 'finer' : 'coarser',
+      verb: dial ? dialMove(change.from, change.to, dial, translate) : change.to < change.from ? 'finer' : 'coarser',
       value: formatGrind(change.to),
       detail: `grind · ${formatGrind(change.from)} › ${formatGrind(change.to)}`
     };
@@ -234,7 +245,7 @@ export function leadChange(diff: RecipeDiff): { verb: string; value: string; det
 function diffRow(label: string, from: string, to: string, why: string): string {
   return `
     <div class="drow">
-      <span class="label k">${escape(label)}</span>
+      <span class="label k">${t(label)}</span>
       <div>
         <div class="nums"><span class="was">${escape(from)}</span><span class="arr">→</span><span class="now">${escape(to)}</span></div>
         ${why ? `<div class="why">${escape(why)}</div>` : ''}
@@ -246,7 +257,7 @@ function diffRow(label: string, from: string, to: string, why: string): string {
 function settingRow(label: string, value: string, why: string): string {
   return `
     <div class="drow">
-      <span class="label k">${escape(label)}</span>
+      <span class="label k">${t(label)}</span>
       <div>
         <div class="nums"><span class="now">${escape(value)}</span></div>
         ${why ? `<div class="why">${escape(why)}</div>` : ''}
@@ -256,8 +267,8 @@ function settingRow(label: string, value: string, why: string): string {
 
 export function renderAdvice(model: AdviceModel | null): string {
   if (!model) {
-    return `<section class="card"><header><h2>Advice</h2></header>
-      <p class="empty">Pull a shot and rate it, and the advice lands here as a single reviewable change.</p></section>`;
+    return `<section class="card"><header><h2>${t('Advice')}</h2></header>
+      <p class="empty">${t('Pull a shot and rate it, and the advice lands here as a single reviewable change.')}</p></section>`;
   }
 
   const { diff } = model;
@@ -290,7 +301,7 @@ export function renderAdvice(model: AdviceModel | null): string {
   // The Tcl skin's best idea: the instruction IS the headline, set large
   // enough to read from across the kitchen. The per-field diff stays, but it
   // belongs under the headline rather than being the only thing there.
-  const lead = model.starting ? null : leadChange(diff);
+  const lead = model.starting ? null : leadChange(diff, model.dial);
   const startAt = model.starting
     ? [...diff.changes, ...diff.held].find((change) => change.field === 'grind') ?? null
     : null;
@@ -298,18 +309,19 @@ export function renderAdvice(model: AdviceModel | null): string {
   return `
     <section class="card">
       <header>
-        <h2>${model.starting ? 'Starting point' : 'Dial-in advice'}</h2>
-        <span class="label">confidence ${escape(model.confidence)}</span>
-        <button class="card-close" data-action="dismiss-advice" aria-label="Close advice">✕</button>
+        <h2>${t(model.starting ? 'Starting point' : 'Dial-in advice')}</h2>
+        <span class="label">${t('confidence')} ${escape(model.confidence)}</span>
+        <button class="card-close" data-action="dismiss-advice" aria-label="${t('Close advice')}">✕</button>
       </header>
       <div class="advice-body">
-        ${lead ? `<div class="hero"><b>${escape(lead.verb)}</b><span>${escape(lead.value)}</span></div>
+        ${lead ? `<div class="hero"><b>${t(lead.verb)}</b><span>${model.dial && diff.changes.some(c => c.field === 'grind' && typeof c.from === 'number') ? '→ ' : ''}${escape(lead.value)}</span></div>
                   <div class="herosub">${escape(lead.detail)}</div>` : ''}
-        ${startAt ? `<div class="hero"><b>start at</b><span>${escape(shown(startAt, 'to'))}</span></div>
+        ${startAt ? `<div class="hero"><b>${t('start at')}</b><span>${escape(shown(startAt, 'to'))}</span></div>
                      <div class="herosub">grind \u00b7 first shot for this bag</div>` : ''}
+        ${model.fixed ? `<div class="herosub">${t('Fixed for this bag')} · ${escape(model.fixed)}</div>` : ''}
         <p class="diagnosis">${escape(model.diagnosis)}</p>
-        ${rows || '<p class="empty">Nothing to change. Pull it again the same way.</p>'}
-        ${held ? `<div class="drow"><span class="label k">Held</span><div><div class="held">${escape(held)}</div><div class="why">Deliberately unchanged, so the next shot tells us one thing cleanly.</div></div></div>` : ''}
+        ${rows || `<p class="empty">${t('Nothing to change. Pull it again the same way.')}</p>`}
+        ${held ? `<div class="drow"><span class="label k">${t('Held')}</span><div><div class="held">${escape(held)}</div><div class="why">Deliberately unchanged, so the next shot tells us one thing cleanly.</div></div></div>` : ''}
       </div>
       <!--
         Close is not optional. Applying the advice used to leave this card up
@@ -317,10 +329,10 @@ export function renderAdvice(model: AdviceModel | null): string {
         shot — so the screen became a trap.
       -->
       <div class="actions">
-        <button class="btn primary" data-action="apply" ${model.busy ? 'disabled' : ''}>${model.starting ? 'Use these settings' : 'Use for next shot'}</button>
-        ${model.canReconsider ? `<button class="btn" data-action="toggle-rebuttal">${model.rebuttalOpen ? 'Never mind' : 'I disagree'}</button>` : ''}
-        <button class="btn" data-action="undo" ${model.canUndo && !model.busy ? '' : 'disabled'}>Undo</button>
-        <button class="btn ghost" data-action="dismiss-advice" ${model.busy ? 'disabled' : ''}>Close</button>
+        <button class="btn primary" data-action="apply" ${model.busy ? 'disabled' : ''}>${t(model.starting ? 'Use these settings' : 'Use for next shot')}</button>
+        ${model.canReconsider ? `<button class="btn" data-action="toggle-rebuttal">${t(model.rebuttalOpen ? 'Never mind' : 'I disagree')}</button>` : ''}
+        <button class="btn" data-action="undo" ${model.canUndo && !model.busy ? '' : 'disabled'}>${t('Undo')}</button>
+        <button class="btn ghost" data-action="dismiss-advice" ${model.busy ? 'disabled' : ''}>${t('Close')}</button>
       </div>
       ${model.rebuttalOpen ? rebuttalBox(model) : ''}
     </section>`;
@@ -364,8 +376,8 @@ export function renderAdviceStrip(
       <section class="advice-strip asking-strip" role="status">
         <span class="ai-badge">AI</span>
         <span class="asking-copy">
-          <b>Reading your shot<span class="ellipsis"></span></b>
-          <small>Usually under a minute. You can keep using the skin.</small>
+          <b>${t('Reading your shot')}<span class="ellipsis"></span></b>
+          <small>${t('Usually under a minute. You can keep using the skin.')}</small>
         </span>
         <span class="asking-elapsed" data-asking-elapsed>${Math.max(0, Math.round(askingForS))}s</span>
       </section>`;
@@ -380,11 +392,11 @@ export function renderAdviceStrip(
         aria-label="Reopen the advice that was applied">
         <span class="ai-badge">AI</span>
         <span class="applied-copy">
-          <b>Applied</b>
+          <b>${t('Applied')}</b>
           <span>${escape(applied.summary)}</span>
         </span>
-        <b class="applied-details">Details ›</b>
-        ${applied.canUndo ? `<button class="btn applied-undo" data-action="undo" ${applied.busy ? 'disabled' : ''}>Undo</button>` : ''}
+        <b class="applied-details">${t('Details ›')}</b>
+        ${applied.canUndo ? `<button class="btn applied-undo" data-action="undo" ${applied.busy ? 'disabled' : ''}>${t('Undo')}</button>` : ''}
       </section>`;
   }
 
@@ -393,10 +405,10 @@ export function renderAdviceStrip(
       <section class="advice-strip starter-strip">
         <span class="ai-badge">AI</span>
         <span class="starter-copy">
-          <b>No shots for this coffee yet.</b>
-          <small>${escape(starter.hint ?? 'Ask AI for a profile, grind, dose, ratio and temperature for this bag.')}</small>
+          <b>${t('No shots for this coffee yet.')}</b>
+          <small>${escape(starter.hint ?? translate('Ask AI for a profile, grind, dose, ratio and temperature for this bag.'))}</small>
         </span>
-        <button class="btn primary starter-go" data-action="starter-advice" ${starter.ready && !starter.busy ? '' : 'disabled'}>${starter.busy ? 'Asking…' : 'Get a starting point'}</button>
+        <button class="btn primary starter-go" data-action="starter-advice" ${starter.ready && !starter.busy ? '' : 'disabled'}>${t(starter.busy ? 'Asking…' : 'Get a starting point')}</button>
       </section>`;
   }
 
@@ -405,7 +417,7 @@ export function renderAdviceStrip(
     <${tag} class="advice-strip${actionable ? '' : ' static'}" ${actionable ? 'data-action="advice-details" aria-label="Open AI advice details"' : ''}>
       <span class="ai-badge">AI</span>
       <span>${escape(message)}</span>
-      ${actionable ? '<b>Details ›</b>' : ''}
+      ${actionable ? `<b>${t('Details ›')}</b>` : ''}
     </${tag}>`;
 }
 
@@ -419,11 +431,11 @@ export function renderAdviceStrip(
 function rebuttalBox(model: AdviceModel): string {
   return `
     <form class="rebuttal" data-action="reconsider">
-      <span class="label">What did it get wrong?</span>
+      <span class="label">${t('What did it get wrong?')}</span>
       <textarea name="rebuttal" rows="2" placeholder="e.g. it was not sour, it was thin and watery"
         ${model.reconsidering ? 'disabled' : ''}>${escape(model.rebuttalText)}</textarea>
       <button class="btn primary" type="submit" ${model.reconsidering ? 'disabled' : ''}>
-        ${model.reconsidering ? 'Rethinking…' : 'Reconsider'}
+        ${t(model.reconsidering ? 'Rethinking…' : 'Reconsider')}
       </button>
     </form>`;
 }
@@ -526,27 +538,30 @@ export interface ShotChartModel {
     pressureBar: readonly number[];
     flowMlS: readonly number[];
     temperatureC?: readonly number[] | null;
+    weightG?: readonly number[] | null;
+    weightFlow?: readonly number[] | null;
   } | null;
   evidence: readonly EvidenceWindow[];
   phases: FlowPhases | null;
   title?: string;
   comparisonLabel?: string | null;
   canCycleComparison?: boolean;
+  comparingBest?: boolean;
 }
 
 
 export function renderShot(model: ShotChartModel | null, detailed = false): string {
   if (!model || model.elapsedS.length < 2) {
     return `<section class="card shot-placeholder">
-      <header><h2>Last shot</h2></header>
+      <header><h2>${t('Last shot')}</h2></header>
       <div class="first-shot">
-        <p class="empty">Pull a shot and its pressure and flow are drawn here, live.</p>
+        <p class="empty">${t('Pull a shot and its pressure and flow are drawn here, live.')}</p>
       </div>
     </section>`;
   }
 
   const W = 1000;
-  const showDetail = detailed && Boolean(model.weightG?.length || model.temperatureC?.length);
+  const showDetail = (detailed || model.comparingBest) && Boolean(model.weightG?.length || model.temperatureC?.length);
   const H = showDetail ? 410 : detailed ? 285 : 260;
   const left = 46;
   const right = W - 46;
@@ -638,7 +653,7 @@ export function renderShot(model: ShotChartModel | null, detailed = false): stri
 
   let detailPlot = '';
   if (showDetail) {
-    const maxWeight = Math.max(50, ...(model.weightG ?? [0]));
+    const maxWeight = Math.max(50, ...(model.weightG ?? []), ...(model.comparingBest ? model.previous?.weightG ?? [] : []));
     const weightY = (value: number) => detailBottom - (Math.max(0, value) / maxWeight) * (detailBottom - detailTop);
     const tempY = (value: number) => detailBottom - ((Math.max(75, Math.min(100, value)) - 75) / 25) * (detailBottom - detailTop);
     detailPlot = `
@@ -646,16 +661,17 @@ export function renderShot(model: ShotChartModel | null, detailed = false): stri
       <line class="axis" x1="${left}" y1="${detailTop}" x2="${left}" y2="${detailBottom}"/>
       <text class="tick" x="${left}" y="${detailTop - 8}">weight · 0–${Math.ceil(maxWeight)}g</text>
       <text class="tick" x="${right}" y="${detailTop - 8}" text-anchor="end">temperature · 75–100°C</text>
+      ${model.comparingBest && model.previous?.weightG?.length ? `<polyline class="previous-line" points="${path(model.previous.elapsedS, model.previous.weightG, weightY)}" fill="none" stroke="var(--accent)"/>` : ''}
       ${model.weightG?.length ? `<polyline points="${path(model.elapsedS, model.weightG, weightY)}" fill="none" stroke="var(--accent)" stroke-width="2.4"/>` : ''}
       ${model.previous?.temperatureC?.length ? `<polyline class="previous-line" points="${path(model.previous.elapsedS, model.previous.temperatureC, tempY)}" fill="none" stroke="var(--warm)"/>` : ''}
       ${model.temperatureC?.length ? `<polyline points="${path(model.elapsedS, model.temperatureC, tempY)}" fill="none" stroke="var(--warm)" stroke-width="2.4"/>` : ''}`;
   }
 
   return `
-    <section class="card shot-chart${detailed ? ' detailed' : ''}">
+    <section class="card shot-chart${model.comparingBest ? ' best-overlay' : ''}${detailed ? ' detailed' : ''}">
       <header>
         <h2>${escape(model.title ?? 'Last shot')}</h2>
-        <div class="chart-heading"><span class="label">${duration.toFixed(1)}s${
+        <div class="chart-heading"><span class="label">${model.elapsedS.at(-1)!.toFixed(1)}s${
           model.phases ? ` · ${model.phases.preinfusionS}s to first flow${verdict ? ` · ${verdict}` : ''}` : ''
         }</span>${model.canCycleComparison ? `<button class="btn compare-cycle" data-action="cycle-comparison">${escape(model.comparisonLabel ? `Compare · ${model.comparisonLabel}` : 'Compare · off')}</button>` : ''}</div>
       </header>
@@ -674,7 +690,7 @@ export function renderShot(model: ShotChartModel | null, detailed = false): stri
         ${stageMarkers}
         <line class="axis" x1="${left}" y1="${primaryBottom}" x2="${right}" y2="${primaryBottom}"/>
         <line class="axis" x1="${left}" y1="${top}" x2="${left}" y2="${primaryBottom}"/>
-        ${previous}${goals}
+        ${previous}${model.comparingBest && model.previous?.weightFlow?.length ? `<polyline class="previous-line" points="${path(model.previous.elapsedS, model.previous.weightFlow)}" fill="none" stroke="var(--accent)"/>` : ''}${goals}
         <polyline points="${mainPath(model.pressureBar)}" fill="none" stroke="var(--good)" stroke-width="2.2" stroke-linejoin="round"/>
         <polyline points="${mainPath(model.flowMlS)}" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linejoin="round"/>
         ${model.weightFlow?.length ? `<polyline points="${mainPath(model.weightFlow)}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round"/>` : ''}
@@ -690,11 +706,11 @@ export function renderShot(model: ShotChartModel | null, detailed = false): stri
       </svg>
       <div class="scrub-readout" aria-live="polite"></div>
       <div class="legend">
-        <span><i style="background:var(--good)"></i>pressure · bar</span>
-        <span><i style="background:var(--blue)"></i>flow · mL/s</span>
+        <span><i style="background:var(--good)"></i>${t('pressure · bar')}</span>
+        <span><i style="background:var(--blue)"></i>${t('flow · mL/s')}</span>
         ${model.weightFlow?.length ? '<span><i style="background:var(--accent)"></i>weight · g/s</span>' : ''}
-        ${model.pressureGoal?.length || model.flowGoal?.length ? '<span class="target-key"><i></i>target</span>' : '<span class="target-key unavailable"><i></i>target · captured next shot</span>'}
-        ${model.previous ? `<span class="previous-key"><i></i>${escape(model.comparisonLabel ?? 'previous shot')}</span>` : `<span class="previous-key unavailable"><i></i>${model.canCycleComparison ? 'comparison off' : 'previous shot · none for this bean'}</span>`}
+        ${model.pressureGoal?.length || model.flowGoal?.length ? `<span class="target-key"><i></i>${t('target')}</span>` : '<span class="target-key unavailable"><i></i>target · captured next shot</span>'}
+        ${model.previous ? `<span class="previous-key"><i></i>${escape(model.comparisonLabel ?? 'previous shot')}</span>` : `<span class="previous-key unavailable"><i></i>${model.comparingBest ? t('Curve data is incomplete for this comparison.') : model.canCycleComparison ? 'comparison off' : 'previous shot · none for this bean'}</span>`}
         ${showDetail && model.weightG?.length ? '<span><i style="background:var(--accent)"></i>total weight · g</span>' : ''}
         ${showDetail && model.temperatureC?.length ? '<span><i style="background:var(--warm)"></i>temperature · °C</span>' : ''}
         ${model.evidence.length ? '<span><i style="background:var(--accent)"></i>what the advice is pointing at</span>' : ''}
@@ -711,10 +727,10 @@ export function renderGraphOverlay(model: ShotChartModel): string {
       <button class="graph-close" data-action="close-graph" aria-label="Close detailed graph">×</button>
       ${renderShot(model, true)}
       <div class="graph-stats">
-        <span><small>Peak pressure</small><b>${peakPressure.toFixed(1)} bar</b></span>
-        <span><small>Peak flow</small><b>${peakFlow.toFixed(1)} mL/s</b></span>
-        <span><small>Final weight</small><b>${finalWeight === undefined ? '—' : `${finalWeight.toFixed(1)} g`}</b></span>
-        <span><small>First flow</small><b>${model.phases ? `${model.phases.preinfusionS.toFixed(1)} s` : '—'}</b></span>
+        <span><small>${t('Peak pressure')}</small><b>${peakPressure.toFixed(1)} bar</b></span>
+        <span><small>${t('Peak flow')}</small><b>${peakFlow.toFixed(1)} mL/s</b></span>
+        <span><small>${t('Final weight')}</small><b>${finalWeight === undefined ? '—' : `${finalWeight.toFixed(1)} g`}</b></span>
+        <span><small>${t('First flow')}</small><b>${model.phases ? `${model.phases.preinfusionS.toFixed(1)} s` : '—'}</b></span>
       </div>
     </div>
   </div>`;
@@ -738,7 +754,7 @@ const TAB_LABELS: Record<Tab, string> = {
 export function renderNav(active: Tab, needsSetup: boolean): string {
   const items = TABS.map((tab) => {
     const badge = tab === 'setup' && needsSetup ? '<i class="dot"></i>' : '';
-    return `<button class="tab${tab === active ? ' on' : ''}" data-action="tab" data-tab="${tab}"${tab === active ? ' aria-current="page"' : ''}>${TAB_LABELS[tab]}${badge}</button>`;
+    return `<button class="tab${tab === active ? ' on' : ''}" data-action="tab" data-tab="${tab}"${tab === active ? ' aria-current="page"' : ''}>${t(TAB_LABELS[tab])}${badge}</button>`;
   }).join('');
   return `<nav class="tabs">${items}</nav>`;
 }
@@ -830,29 +846,29 @@ export function renderProfileEditor(model: ProfileEditorModel): string {
           </span>
         </div>
         <div class="stepfields">
-          <label class="bag-field"><span class="label">Holds</span>
+          <label class="bag-field"><span class="label">${t('Holds')}</span>
             <span class="chips">
               ${(['pressure', 'flow'] as const).map((mode) =>
-                `<button type="button" class="chip${step.pump === mode ? ' on' : ''}" data-action="step-edit" data-index="${index}" data-field="pump" data-value="${mode}">${mode === 'pressure' ? 'Pressure' : 'Flow'}</button>`
+                `<button type="button" class="chip${step.pump === mode ? ' on' : ''}" data-action="step-edit" data-index="${index}" data-field="pump" data-value="${mode}">${t(mode === 'pressure' ? 'Pressure' : 'Flow')}</button>`
               ).join('')}
             </span>
           </label>
-          <label class="bag-field"><span class="label">Target <em>${unit}</em></span>
+          <label class="bag-field"><span class="label">${t('Target')} <em>${unit}</em></span>
             <input type="number" inputmode="decimal" step="0.1" min="0" value="${target}"
               data-action="step-edit" data-index="${index}" data-field="target" />
           </label>
-          <label class="bag-field"><span class="label">Seconds</span>
+          <label class="bag-field"><span class="label">${t('Seconds')}</span>
             <input type="number" inputmode="numeric" step="1" min="0" value="${step.seconds ?? 0}"
               data-action="step-edit" data-index="${index}" data-field="seconds" />
           </label>
-          <label class="bag-field"><span class="label">Temp <em>°C</em></span>
+          <label class="bag-field"><span class="label">${t('Temp')} <em>°C</em></span>
             <input type="number" inputmode="decimal" step="0.5" min="0" value="${step.temperature ?? ''}"
               data-action="step-edit" data-index="${index}" data-field="temperature" />
           </label>
-          <label class="bag-field"><span class="label">Enters</span>
+          <label class="bag-field"><span class="label">${t('Enters')}</span>
             <span class="chips">
               ${(['fast', 'smooth'] as const).map((mode) =>
-                `<button type="button" class="chip${step.transition === mode ? ' on' : ''}" data-action="step-edit" data-index="${index}" data-field="transition" data-value="${mode}">${mode === 'fast' ? 'Jump' : 'Ramp'}</button>`
+                `<button type="button" class="chip${step.transition === mode ? ' on' : ''}" data-action="step-edit" data-index="${index}" data-field="transition" data-value="${mode}">${t(mode === 'fast' ? 'Jump' : 'Ramp')}</button>`
               ).join('')}
             </span>
           </label>
@@ -863,14 +879,14 @@ export function renderProfileEditor(model: ProfileEditorModel): string {
   return `
     <main class="screen profile-editor">
       <header class="screen-heading">
-        <div><h1>${model.fresh ? 'New profile' : 'Edit profile'}</h1><p>${escape(describePlan(model.profile))}</p></div>
-        <button class="btn" type="button" data-action="profile-edit-close">Cancel</button>
+        <div><h1>${t(model.fresh ? 'New profile' : 'Edit profile')}</h1><p>${escape(describePlan(model.profile))}</p></div>
+        <button class="btn" type="button" data-action="profile-edit-close">${t('Cancel')}</button>
       </header>
 
       <div class="editor-top">
-        <label class="bag-field editor-title"><span class="label">Name</span>
+        <label class="bag-field editor-title"><span class="label">${t('Name')}</span>
           <input name="profileTitle" value="${escape(model.profile.title ?? '')}" data-action="profile-title"
-            placeholder="What to call it" />
+            placeholder="${t('What to call it')}" />
         </label>
         <div class="editor-preview">${planSpark(plan)}</div>
       </div>
@@ -878,10 +894,10 @@ export function renderProfileEditor(model: ProfileEditorModel): string {
       <ol class="steplist">${rows}</ol>
 
       <div class="editor-actions">
-        <button class="btn" type="button" data-action="step-add" ${model.busy ? 'disabled' : ''}>Add step</button>
+        <button class="btn" type="button" data-action="step-add" ${model.busy ? 'disabled' : ''}>${t('Add step')}</button>
         <span class="editor-problem">${model.problem ? escape(model.problem) : ''}</span>
         <button class="btn primary" type="button" data-action="profile-save" ${model.problem || model.busy ? 'disabled' : ''}>
-          ${model.busy ? 'Saving…' : 'Save &amp; use'}
+          ${t(model.busy ? 'Saving…' : 'Save & use')}
         </button>
       </div>
     </main>`;
@@ -889,8 +905,8 @@ export function renderProfileEditor(model: ProfileEditorModel): string {
 
 export function renderProfiles(rows: readonly ProfileRow[], filter: string, busy: boolean): string {
   if (rows.length === 0) {
-    return `<main class="screen profiles-screen"><header class="screen-heading"><div><h1>Profiles</h1><p>Choose the pressure and flow plan for the next shot.</p></div></header>
-      <p class="empty empty-screen">No profiles from the gateway yet.</p></main>`;
+    return `<main class="screen profiles-screen"><header class="screen-heading"><div><h1>${t('Profiles')}</h1><p>${t('Choose the pressure and flow plan for the next shot.')}</p></div></header>
+      <p class="empty empty-screen">${t('No profiles from the gateway yet.')}</p></main>`;
   }
 
   const needle = filter.trim().toLowerCase();
@@ -904,10 +920,10 @@ export function renderProfiles(rows: readonly ProfileRow[], filter: string, busy
         <span class="rowcopy" data-action="profile-duplicate" data-id="${escape(entry.id)}" role="button" tabindex="0"
           aria-label="Duplicate ${escape(entry.title)}">copy</span>
         ${entry.active
-          ? '<span class="pill ok">in use</span>'
+          ? `<span class="pill ok">${t('in use')}</span>`
           : entry.usedCount
             ? `<span class="rowgo">${entry.usedCount} shot${entry.usedCount === 1 ? '' : 's'}</span>`
-            : '<span class="rowgo">use</span>'}
+            : `<span class="rowgo">${t('use')}</span>`}
       </button>`;
 
   // Grouped, because 73 profiles in gateway order is a haystack. What is on
@@ -916,10 +932,10 @@ export function renderProfiles(rows: readonly ProfileRow[], filter: string, busy
   const section = (title: string, entries: readonly ProfileRow[]): string =>
     entries.length === 0
       ? ''
-      : `<h2 class="profile-group">${escape(title)}</h2><div class="list">${entries.map(row).join('')}</div>`;
+      : `<h2 class="profile-group">${t(title)}</h2><div class="list">${entries.map(row).join('')}</div>`;
 
   const body = needle
-    ? `<div class="list">${shown.map(row).join('') || '<p class="empty">Nothing matches that.</p>'}</div>`
+    ? `<div class="list">${shown.map(row).join('') || `<p class="empty">${t('Nothing matches that.')}</p>`}</div>`
     : [
         section('In use', shown.filter((entry) => entry.active)),
         section('You have brewed with', shown.filter((entry) => !entry.active && (entry.usedCount ?? 0) > 0)),
@@ -928,10 +944,10 @@ export function renderProfiles(rows: readonly ProfileRow[], filter: string, busy
 
   return `
     <main class="screen profiles-screen">
-      <header class="screen-heading"><div><h1>Profiles</h1><p>Choose the pressure and flow plan for the next shot.</p></div><span>${shown.length} of ${rows.length}</span></header>
+      <header class="screen-heading"><div><h1>${t('Profiles')}</h1><p>${t('Choose the pressure and flow plan for the next shot.')}</p></div><span>${shown.length} of ${rows.length}</span></header>
       <div class="profile-tools">
-        <input class="search" type="search" placeholder="Search profiles" value="${escape(filter)}" data-action="filter-profiles" />
-        <button class="btn" type="button" data-action="profile-new" ${busy ? 'disabled' : ''}>New profile</button>
+        <input class="search" type="search" placeholder="${t('Search profiles')}" value="${escape(filter)}" data-action="filter-profiles" />
+        <button class="btn" type="button" data-action="profile-new" ${busy ? 'disabled' : ''}>${t('New profile')}</button>
       </div>
       ${body}
     </main>`;
@@ -958,7 +974,23 @@ export interface BatchRow {
   active: boolean;
 }
 
+type DailySummary = ReturnType<typeof import('../domain/replay.ts').replaySummary>;
+
+export function renderDailyRecipe(daily: DailySummary, busy: boolean, compact = false): string {
+  return `<section class="daily-recipe${compact ? ' compact' : ''}">
+    <div><h3>${t('Daily recipe')}</h3><strong>${escape(daily.dial)}</strong>
+    <p>${escape(daily.profile)} · ${escape(daily.recipe)}</p>
+    ${compact ? '' : `<p>${t('Shots are logged automatically. Taste prompts are paused for this bag.')}</p>`}</div>
+    <button class="btn" data-action="resume-bag" ${busy ? 'disabled' : ''}>${t('Dial in again')}</button></section>`;
+}
+
 export interface BeansModel {
+  daily?: DailySummary | null;
+  locks?: {locks?: import('../advice/bag-locks.ts').BagLocks; error?: string} | null;
+  dose?: number | null;
+  previousBag?: { source: { shot: ShotRecord; date: string; setup: import('../gateway/types.ts').WorkflowWire };
+    targetDate: string; index: number; count: number; done: boolean; message: string; busy: boolean } | null;
+  best?: { id: string; profile: string | null; dose: number | null; yield: number | null; dial: string; busy: boolean; unavailable: boolean } | null;
   rows: readonly BeanRow[];
   busy: boolean;
   /** The bean whose batches are shown, when one is selected. */
@@ -1008,7 +1040,7 @@ export function formatBagSize(grams: number | null): string {
 
 function renderBatches(model: BeansModel): string {
   if (model.activeBeanId === null) {
-    return '<p class="empty">Select a bean to record its bags and roast dates.</p>';
+    return `<p class="empty">${t('Select a bean to record its bags and roast dates.')}</p>`;
   }
   if (model.batches === null) {
     return '<p class="empty">Loading bags…</p>';
@@ -1025,7 +1057,7 @@ function renderBatches(model: BeansModel): string {
         <button class="listrow${batch.active ? ' active' : ''}" data-action="use-batch" data-id="${escape(batch.id)}" ${model.busy ? 'disabled' : ''}>
           <span class="rowmain">${escape(batch.roastDate ? new Date(batch.roastDate).toLocaleDateString() : 'undated bag')}</span>
           <span class="rowmeta">${escape(age)}${escape(left)}${batch.roastLevel ? ` · ${escape(batch.roastLevel)}` : ''}</span>
-          ${batch.active ? '<span class="pill ok">in use</span>' : '<span class="rowgo">use</span>'}
+          ${batch.active ? `<span class="pill ok">${t('in use')}</span>` : `<span class="rowgo">${t('use')}</span>`}
         </button>`;
     })
     .join('');
@@ -1034,11 +1066,32 @@ function renderBatches(model: BeansModel): string {
 
   const levelChips = ROAST_LEVELS.map(
     (level) =>
-      `<button type="button" class="chip${chosen.roastLevel === level ? ' on' : ''}" data-action="pick-roast-level" data-value="${escape(level)}">${escape(level)}</button>`
+      `<button type="button" class="chip${chosen.roastLevel === level ? ' on' : ''}" data-action="pick-roast-level" data-value="${escape(level)}">${t(level)}</button>`
   ).join('');
 
   return `
-    ${list ? `<div class="list">${list}</div>` : '<p class="empty">No bags recorded for this bean yet.</p>'}
+    ${renderPreviousBag(model.previousBag)}
+    ${list ? `<div class="list">${list}</div>` : `<p class="empty">${t('No bags recorded for this bean yet.')}</p>`}
+    ${model.daily ? renderDailyRecipe(model.daily, model.busy) : ''}
+    ${model.locks ? `<section class="fixed-settings"><h3>${t('Keep this setting fixed')}</h3>
+      <p>${t('For AI advice and Apply on this bag.')}</p>
+      ${model.locks.locks ? (['doseG', 'grind'] as const).map(field => {
+        const fixed = model.locks!.locks![field];
+        const value = fixed ?? (field === 'doseG' ? model.dose : model.grind);
+        return `<button type="button" class="chip${fixed === undefined ? '' : ' on'}" aria-pressed="${fixed !== undefined}" data-action="fixed-${field}" ${model.busy || value == null ? 'disabled' : ''}>
+          ${t(field === 'doseG' ? (fixed === undefined ? 'Lock dose' : 'Unlock dose') : (fixed === undefined ? 'Lock grind' : 'Unlock grind'))} · ${value ?? '—'}${field === 'doseG' ? ' g' : ''}</button>`;
+      }).join(' ') : ''}
+      ${model.locks.error ? `<p role="alert">${escape(model.locks.error)} <button class="chip" data-action="retry-locks">${t('Try again')}</button></p>` : ''}
+    </section>` : ''}
+    ${model.batches.some(batch => batch.active) ? `<button class="btn recap-link" data-action="bag-recap">${t('What worked for this bag?')}</button>` : ''}
+    ${model.best ? `<section class="bag-best">
+      <h3>${t('Best shot for this bag')}</h3>
+      <strong>${escape(model.best.dial)}</strong>
+      <p>${[model.best.profile, model.best.dose == null ? '' : t('Dose') + ' ' + model.best.dose + ' g',
+        model.best.yield == null ? '' : t('Target yield') + ' ' + model.best.yield + ' g'].filter(Boolean).map(v => escape(v!)).join(' · ')}</p>
+      ${model.best.unavailable ? `<p>${t('The original brew profile is unavailable for this shot.')}</p>` : ''}
+      <button class="btn" data-action="replay-best" data-id="${escape(model.best.id)}" ${model.best.busy ? 'disabled' : ''}>${t('Brew this shot again')}</button>
+    </section>` : ''}
     <form class="addbean bag-form" data-action="add-batch">
       <!--
         Every field carries its own visible label. The roast date was an
@@ -1047,7 +1100,7 @@ function renderBatches(model: BeansModel): string {
         machine app offers a fixed vocabulary.
       -->
       <label class="bag-field">
-        <span class="label">Roast date</span>
+        <span class="label">${t('Roast date')}</span>
         <!--
           A date input cannot carry a placeholder, and Safari draws an empty
           one as a bare box — which is why this field read as missing. The hint
@@ -1062,12 +1115,12 @@ function renderBatches(model: BeansModel): string {
       </label>
 
       <div class="bag-field">
-        <span class="label">Roast level <em>optional</em></span>
+        <span class="label">${t('Roast level')} <em>${t('optional')}</em></span>
         <div class="chips">${levelChips}</div>
       </div>
 
       <div class="bag-field">
-        <span class="label">Bag size <em>optional</em></span>
+        <span class="label">${t('Bag size')} <em>${t('optional')}</em></span>
         <div class="bag-stepper">
           <button type="button" class="step" data-action="bag-size" data-step="-${BAG_SIZE_STEP_G}" aria-label="smaller bag">−</button>
           <span class="bag-size-value${chosen.weightG === null ? ' unset' : ''}">${escape(formatBagSize(chosen.weightG))}</span>
@@ -1075,25 +1128,72 @@ function renderBatches(model: BeansModel): string {
         </div>
       </div>
 
-      <button class="btn primary bag-submit" type="submit" ${model.busy ? 'disabled' : ''}>Add bag</button>
+      <button class="btn primary bag-submit" type="submit" ${model.busy ? 'disabled' : ''}>${t('Add bag')}</button>
     </form>`;
+}
+
+function renderPreviousBag(offer: BeansModel['previousBag']): string {
+  if (!offer) return '';
+  if (offer.done) return `<p class="bag-best" role="status">${escape(offer.message)}</p>`;
+  const { shot, date, setup } = offer.source;
+  const summary = replaySummary(setup), answer = shot.rating.comparison;
+  const verdict = answer && ratedObservation(answer);
+  const rating = [answer?.goal && verdict ? t(tasteGoals[answer.goal]) : '', verdict ? t(verdict) : '',
+    shot.rating.score == null ? '' : escape(shot.rating.score) + '/5'].filter(Boolean).join(' · ');
+  return `<section class="bag-best previous-bag"><span class="label">${t('New bag')}${offer.targetDate ? ' · ' + escape(offer.targetDate) : ''}</span><h3>${t('Start this bag from a previous bag')}</h3>
+    <p>${t('Saved best')} · ${escape(date || new Date(shot.at).toLocaleDateString())}${rating ? ' · ' + rating : ''}</p>
+    <strong>${escape(summary.dial)}</strong><p>${escape(summary.profile)}<br>${escape(summary.recipe)}</p>
+    ${offer.count > 1 ? `<button class="chip" data-action="another-bag-best" ${offer.busy ? 'disabled' : ''}>${t('Another saved best')} · ${offer.index+1}/${offer.count}</button>` : ''}
+    <div class="actions"><button class="btn primary" data-action="use-bag-start" ${offer.busy ? 'disabled' : ''}>${t('Use as starting point')}</button>
+    <button class="btn" data-action="start-fresh" ${offer.busy ? 'disabled' : ''}>${t('Start fresh')}</button></div>
+    <p class="fresh-hint">${t('Start fresh keeps your current setup.')}</p>
+    ${offer.message ? `<p role="status">${escape(offer.message)}</p>` : ''}</section>`;
+}
+
+export function renderBagRecap(bean: string, bagDate: string | null, history: readonly ShotRecord[] | null, cursor: number, busy: boolean): string {
+  const heading = `<header class="screen-heading"><div><h1>${t('What worked for this bag?')}</h1><p>${[bean, bagDate].filter(Boolean).map(escape).join(' · ')}</p></div>
+    <button class="btn" data-action="close-recap">${t('Back to beans')}</button></header>`;
+  const rated = history?.filter(({rating: r}) => r.score != null || RATING_QUESTIONS.some(q => r[q.key]) ||
+    (r.comparison && ratedObservation(r.comparison)));
+  const shot = rated?.[cursor];
+  if (!shot) return `<main class="screen beans-screen">${heading}<p class="empty">${t(history ? 'No rated shots for this bag yet.' : 'Loading shots…')}</p></main>`;
+  const prev = history!.find(r => r.at < shot.at);
+  const answer = shot.rating.comparison;
+  const observation = answer && ratedObservation(answer);
+  const changes = answer?.changes ?? (prev ? compareShot(shot, [prev])?.changes : undefined);
+  const noChanges = !prev && !answer ? 'No earlier shot available for comparison.' :
+    !answer && (prev?.setupVerified === false || shot.setupVerified === false) ? 'Setup comparison unavailable.' : 'No recorded changes since the last shot with this bag';
+  const notes = RATING_QUESTIONS.flatMap(q => shot.rating[q.key] ? [t(q.label) + ' · ' + t(shot.rating[q.key]!)] : []);
+  const when = new Date(shot.at).toLocaleString([], {month:'short', day:'numeric', year:'numeric', hour:'2-digit', minute:'2-digit'});
+  return `<main class="screen beans-screen">${heading}<section class="card recap-card">
+    <header><div><span class="label">${escape(when)}</span><h2>${escape(shot.recipe.profileTitle ?? bean)}</h2></div>
+      <div class="actions"><button class="btn" data-action="recap-older" ${cursor >= rated!.length - 1 ? 'disabled' : ''}>${t('Older shot')}</button>
+      <button class="btn" data-action="recap-newer" ${cursor === 0 ? 'disabled' : ''}>${t('Newer shot')}</button></div></header>
+    <div class="recap-columns"><section><h3>${t('Your rating')}</h3>
+      ${observation ? `<p class="recap-verdict">${answer?.goal ? t(tasteGoals[answer.goal]) + ' · ' : ''}${t(observation)}</p>` : ''}
+      ${shot.rating.score == null ? '' : `<strong class="recap-score">${escape(shot.rating.score)} / 5</strong>`}
+      ${notes.map(n => `<p>${n}</p>`).join('')}</section>
+    <section><h3>${t('Changed since the last shot with this bag')}</h3>
+      ${changes?.length ? changes.map(c => `<p class="recap-diff">${escape(changeText(c, translate))}</p>`).join('') : `<p>${t(noChanges)}</p>`}</section></div>
+    <footer><strong>${escape(grinderInstruction(recordedDial(shot)))}</strong><button class="btn primary" data-action="replay-recap" data-id="${escape(shot.id)}" ${busy ? 'disabled' : ''}>${t('Brew this shot again')}</button></footer>
+    </section></main>`;
 }
 
 export function renderBeansScreen(model: BeansModel): string {
   return `
     <main class="screen beans-screen">
-      <header class="screen-heading"><div><h1>Beans &amp; grind</h1><p>Keep each coffee and bag tied to the setting that dialled it in.</p></div></header>
+      <header class="screen-heading"><div><h1>${t('Beans & grind')}</h1><p>${t('Keep each coffee and bag tied to the setting that dialled it in.')}</p></div></header>
       <div class="beans-grid">
         ${renderBeans(model.rows, model.busy, model.editingBean ?? null, model.deleteArmed ?? false)}
         <section class="card bags-card">
       <header>
-        <h2>Bags${model.activeBeanName ? ` · ${escape(model.activeBeanName)}` : ''}</h2>
+        <h2>${t('Bags')}${model.activeBeanName ? ` · ${escape(model.activeBeanName)}` : ''}</h2>
         ${model.batches ? `<span class="label">${model.batches.length} recorded</span>` : ''}
       </header>
       ${renderBatches(model)}
         </section>
         <section class="grind-library-card">
-          <span class="label">${escape(model.grinderName || 'Grind setting')}</span>
+          <span class="label">${escape(model.grinderName || translate('Grind setting'))}</span>
           <!--
             Typeable, not just steppable. Grinders run on wildly different
             scales — 0.1-0.5 on a Lagom, 0-50 on a Niche — so stepping by 0.05
@@ -1101,12 +1201,12 @@ export function renderBeansScreen(model: BeansModel): string {
             there was no way to set a grind at all.
           -->
           <input class="grind-entry${model.grind === null || model.grind === undefined ? ' unset' : ''}"
-            type="number" inputmode="decimal" step="0.05" min="0"
-            name="grind" data-action="set-grind" aria-label="Grind setting"
-            placeholder="Not set"
+            type="number" inputmode="decimal" step="any" min="0"
+            name="grind" data-action="set-grind" aria-label="${t('Grind setting')}"
+            placeholder="${t('Not set')}"
             value="${model.grind === null || model.grind === undefined ? '' : escape(formatGrind(model.grind))}" />
           <div class="grind-actions">
-            <button data-action="dec" data-field="grind" data-step="0.05">finer</button><span>‹</span><span>›</span><button data-action="inc" data-field="grind" data-step="0.05">coarser</button>
+            <button data-action="dec" data-field="grind" data-step="0.05">${t('finer')}</button><span>‹</span><span>›</span><button data-action="inc" data-field="grind" data-step="0.05">${t('coarser')}</button>
           </div>
           ${model.grind === null || model.grind === undefined
             ? `<p class="grind-hint">${model.grinderRange ? 'Tap the number to type it, or nudge to start from the middle of your dial range.' : 'Tap the number to type your grinder&rsquo;s setting.'}</p>`
@@ -1127,13 +1227,13 @@ function beanEditor(bean: BeanRow, busy: boolean, deleteArmed: boolean): string 
     <section class="bean-editor-inline">
       <p class="bean-editor-note">Correct a typo without losing this coffee&rsquo;s shot history.</p>
       <form class="editbean" data-action="edit-bean" data-id="${escape(bean.id)}">
-        <label class="bag-field"><span class="label">Roaster</span><input name="roaster" value="${escape(bean.roaster)}" required /></label>
-        <label class="bag-field"><span class="label">Bean</span><input name="name" value="${escape(bean.name)}" required /></label>
-        <label class="bag-field"><span class="label">Origin <em>optional</em></span><input name="country" value="${escape(bean.origin)}" /></label>
-        <button class="btn primary" type="submit" ${busy ? 'disabled' : ''}>Save details</button>
+        <label class="bag-field"><span class="label">${t('Roaster')}</span><input name="roaster" value="${escape(bean.roaster)}" required /></label>
+        <label class="bag-field"><span class="label">${t('Bean')}</span><input name="name" value="${escape(bean.name)}" required /></label>
+        <label class="bag-field"><span class="label">${t('Origin')} <em>${t('optional')}</em></span><input name="country" value="${escape(bean.origin)}" /></label>
+        <button class="btn primary" type="submit" ${busy ? 'disabled' : ''}>${t('Save details')}</button>
       </form>
       <div class="bean-danger">
-        <button class="btn danger" type="button" data-action="delete-bean" data-id="${escape(bean.id)}" ${busy ? 'disabled' : ''}>${deleteArmed ? 'Tap again to delete bean' : 'Delete bean'}</button>
+        <button class="btn danger" type="button" data-action="delete-bean" data-id="${escape(bean.id)}" ${busy ? 'disabled' : ''}>${t(deleteArmed ? 'Tap again to delete bean' : 'Delete bean')}</button>
       </div>
     </section>`;
 }
@@ -1151,10 +1251,10 @@ export function renderBeans(
         <button class="listrow" data-action="use-bean" data-id="${escape(row.id)}" ${busy ? 'disabled' : ''}>
           <span class="rowmain">${escape(row.name)}</span>
           <span class="rowmeta">${escape(row.roaster)}${row.origin ? ` · ${escape(row.origin)}` : ''}</span>
-          ${row.active ? '<span class="pill ok">in use</span>' : '<span class="rowgo">use</span>'}
+          ${row.active ? `<span class="pill ok">${t('in use')}</span>` : `<span class="rowgo">${t('use')}</span>`}
         </button>
         <button class="beanedit" data-action="${editing?.id === row.id ? 'edit-bean-close' : 'edit-bean-open'}" data-id="${escape(row.id)}"
-          aria-label="${editing?.id === row.id ? 'Close' : 'Edit'} ${escape(row.name)}" ${busy ? 'disabled' : ''}>${editing?.id === row.id ? '✕' : '✎'}</button>
+          aria-label="${t(editing?.id === row.id ? 'Close' : 'Edit')} ${escape(row.name)}" ${busy ? 'disabled' : ''}>${editing?.id === row.id ? '✕' : '✎'}</button>
       </div>
       ${editing?.id === row.id ? beanEditor(editing, busy, deleteArmed) : ''}`
     )
@@ -1162,13 +1262,13 @@ export function renderBeans(
 
   return `
     <section class="card beans-library-card">
-      <header><h2>Beans</h2><span class="label">${rows.length} in the library</span></header>
+      <header><h2>${t('Beans')}</h2><span class="label">${rows.length} in the library</span></header>
       ${list ? `<div class="list">${list}</div>` : '<p class="empty">No beans yet. Add the bag in the hopper and Crema will keep its dial-in.</p>'}
       <form class="addbean" data-action="add-bean">
-        <input name="roaster" placeholder="Roaster" required />
-        <input name="name" placeholder="Bean" required />
+        <input name="roaster" placeholder="${t('Roaster')}" required />
+        <input name="name" placeholder="${t('Bean')}" required />
         <input name="country" placeholder="Origin (optional)" />
-        <button class="btn primary" type="submit" ${busy ? 'disabled' : ''}>Add bean</button>
+        <button class="btn primary" type="submit" ${busy ? 'disabled' : ''}>${t('Add bean')}</button>
       </form>
     </section>`;
 }
@@ -1193,6 +1293,8 @@ export interface ShotRow {
 }
 
 export interface ShotDetailModel {
+  dailyChoice?: boolean;
+  skipDialIn?: boolean;
   id?: string;
   summary: string;
   when: string;
@@ -1205,6 +1307,14 @@ export interface ShotDetailModel {
   ready?: boolean;
   busy?: boolean;
   canApply?: boolean;
+  replayBusy?: boolean;
+  bestForBag?: boolean;
+  canCompareBest?: boolean;
+  bestChanges?: ShotChange[];
+  hasBestOverlay?: boolean;
+  bestSetupUnverified?: boolean;
+  recordedDial?: string;
+  replayResult?: { dial: string; profile: string; recipe: string };
   rebuttalOpen?: boolean;
   rebuttalText?: string;
   rebuttalReasons?: readonly string[];
@@ -1233,7 +1343,7 @@ export function renderShots(
   // With nothing recorded there is nothing to plot, and a trail card here said
   // the opposite of the sentence directly beneath it.
   if (rows.length === 0) {
-    return `<main class="screen shot-history"><header class="screen-heading"><div><h1>Recent shots</h1><p>Your saved recipes, tasting notes, and advice.</p></div></header>
+    return `<main class="screen shot-history"><header class="screen-heading"><div><h1>${t('Recent shots')}</h1><p>${t('Your saved recipes, tasting notes, and advice.')}</p></div></header>
       <p class="empty empty-screen">No shots recorded yet. Pull one and it will appear here with its advice — and once a coffee has a few rated shots, its dial-in trail appears above.</p></main>`;
   }
 
@@ -1249,7 +1359,7 @@ export function renderShots(
         <strong class="shot-recipe">${escape(row.summary)}</strong>
         <span class="shot-score ${row.scoreValue !== null && row.scoreValue !== undefined && row.scoreValue >= 4 ? 'good' : ''}">
           ${row.scoreValue === null || row.scoreValue === undefined ? 'Rate ›' : `${row.scoreValue}/5`}
-          <small>Open review ›</small>
+          <small>${t('Open review ›')}</small>
         </span>
       </button>`
     )
@@ -1257,7 +1367,7 @@ export function renderShots(
 
   return `
     <main class="screen shot-history">
-      <header class="screen-heading"><div><h1>Recent shots</h1><p>Open any shot to get or re-run its AI review, disagree, apply, or delete.</p></div><span>${rows.length} of ${total}</span></header>
+      <header class="screen-heading"><div><h1>${t('Recent shots')}</h1><p>Open any shot to get or re-run its AI review, disagree, apply, or delete.</p></div><span>${rows.length} of ${total}</span></header>
       <div class="history-trail">${renderTrail(trail, trailCoffee, canCycleTrail)}</div>
       <div class="shot-list">
         ${list}
@@ -1282,9 +1392,26 @@ export function renderShotDetail(detail: ShotDetailModel): string {
         <button class="card-close" data-action="close-shot" aria-label="Close this shot">✕</button>
       </header>
       <div class="drow">
-        <span class="label k">Setup</span>
-        <div class="held">${escape(detail.profileTitle)}${detail.coffeeName ? ` · ${escape(detail.coffeeName)}` : ''}</div>
+        <span class="label k">${t('Setup')}</span>
+        <div class="held">${escape(detail.profileTitle)}${detail.coffeeName ? ` · ${escape(detail.coffeeName)}` : ''}
+          ${detail.recordedDial ? `<div>${escape(detail.recordedDial)}</div>` : ''}
+          ${detail.canCompareBest ? `<button class="btn best-toggle" data-action="compare-best" aria-pressed="${detail.bestChanges !== undefined}">${t(detail.bestChanges ? 'Close best comparison' : 'Compare with my best shot')}</button>` : ''}
+          ${detail.id ? `<div class="replay-controls"><button class="btn" data-action="replay-shot" data-id="${escape(detail.id)}" ${detail.replayBusy ? 'disabled' : ''}>${t('Brew this shot again')}</button>
+            ${detail.dailyChoice === undefined ? '' : `<button class="btn" data-action="${detail.dailyChoice ? 'resume-bag' : 'daily-shot'}" data-id="${escape(detail.id)}" ${detail.busy ? 'disabled' : ''}>${t(detail.dailyChoice ? 'Dial in again' : 'This bag is dialed in')}</button>`}
+            ${detail.bestForBag === undefined ? '' : `<button class="btn" data-action="keep-best" data-id="${escape(detail.id)}" ${detail.busy || detail.bestForBag ? 'disabled' : ''}>${t(detail.bestForBag ? 'Kept as best for this bag' : 'Keep as best for this bag')}</button>`}</div>` : ''}
+        </div>
       </div>
+      ${detail.id ? `<div class="drow"><span class="label k">${t('Dial-in')}</span><div>
+        ${detail.skipDialIn ? `<div class="held">${t('Skipped for dial-in')}</div>` : ''}
+        <button class="btn" data-action="toggle-shot-dial-in" data-id="${escape(detail.id)}" ${detail.busy ? 'disabled' : ''}>${t(detail.skipDialIn ? 'Include in dial-in' : 'Skip this shot for dial-in')}</button>
+      </div></div>` : ''}
+      ${detail.bestChanges ? `<section class="best-differences">
+        <h3>${t('Saved best → This shot')}</h3>
+        ${detail.hasBestOverlay ? '' : `<p>${t('Curve data is incomplete for this comparison.')}</p>`}
+        ${detail.bestSetupUnverified ? `<p>${t('Brew settings could not be verified for both shots.')}</p>` : ''}
+        ${detail.bestChanges.length ? `<dl>${detail.bestChanges.map(c => `<div><dt>${t(c.label)}${c.step ? ' (' + escape(c.step) + ')' : ''}</dt><dd>${escape(c.from === 'Off' ? translate('Off') : c.from)} → ${escape(c.to === 'Off' ? translate('Off') : c.to)}</dd></div>`).join('')}</dl>` : `<p>${t('No differences in the values recorded for both shots.')}</p>`}
+      </section>` : ''}
+      ${detail.replayResult ? `<div class="replay-result" role="status"><span class="label">${t('Ready for next shot')}</span><strong>${escape(detail.replayResult.dial)}</strong><div>${escape(detail.replayResult.profile)}</div><div>${escape(detail.replayResult.recipe)}</div></div>` : ''}
       <div class="drow">
         <span class="label k">Tasted</span>
         <div>
@@ -1295,28 +1422,28 @@ export function renderShotDetail(detail: ShotDetailModel): string {
         </div>
       </div>
       ${detail.advice
-        ? `<div class="drow"><span class="label k">Advice</span><div>
+        ? `<div class="drow"><span class="label k">${t('Advice')}</span><div>
              <div class="held">${escape(detail.advice.summary)}</div>
              <div class="why">${escape(detail.advice.diagnosis)}</div>
            </div></div>`
-        : '<div class="drow"><span class="label k">Advice</span><div class="why">None was asked for.</div></div>'}
+        : `<div class="drow"><span class="label k">${t('Advice')}</span><div class="why">None was asked for.</div></div>`}
       ${detail.error && !(detail.rebuttalOpen && detail.id) ? `<p class="why err">${escape(detail.error)}</p>` : ''}
       ${detail.id ? `<div class="shot-actions">
-        ${detail.advice
-          ? `<button class="btn" data-action="toggle-stored-rebuttal" data-id="${escape(detail.id)}">${detail.rebuttalOpen ? 'Never mind' : 'I disagree'}</button>
-             <button class="btn" data-action="review-shot" data-id="${escape(detail.id)}" ${detail.busy || !detail.ready || !detail.chart ? 'disabled' : ''}>${detail.busy ? 'Reviewing…' : 'Re-run AI review'}</button>
-             <button class="btn primary" data-action="apply-stored" data-id="${escape(detail.id)}" ${detail.busy || !detail.canApply ? 'disabled' : ''}>Use for next shot</button>`
-          : `<button class="btn primary" data-action="review-shot" data-id="${escape(detail.id)}" ${detail.busy || !detail.ready || !detail.chart ? 'disabled' : ''}>${detail.busy ? 'Reviewing…' : 'Get AI review'}</button>
+        ${detail.skipDialIn ? '' : detail.advice
+          ? `<button class="btn" data-action="toggle-stored-rebuttal" data-id="${escape(detail.id)}">${t(detail.rebuttalOpen ? 'Never mind' : 'I disagree')}</button>
+             <button class="btn" data-action="review-shot" data-id="${escape(detail.id)}" ${detail.busy || !detail.ready || !detail.chart ? 'disabled' : ''}>${t(detail.busy ? 'Reviewing…' : 'Re-run AI review')}</button>
+             <button class="btn primary" data-action="apply-stored" data-id="${escape(detail.id)}" ${detail.busy || !detail.canApply ? 'disabled' : ''}>${t('Apply AI advice')}</button>`
+          : `<button class="btn primary" data-action="review-shot" data-id="${escape(detail.id)}" ${detail.busy || !detail.ready || !detail.chart ? 'disabled' : ''}>${t(detail.busy ? 'Reviewing…' : 'Get AI review')}</button>
              <span class="review-hint">Then you can Disagree · Re-run · Apply</span>`}
-        <button class="btn danger" data-action="delete-shot" data-id="${escape(detail.id)}" ${detail.busy ? 'disabled' : ''}>${detail.deleteArmed ? 'Tap again to delete' : 'Delete'}</button>
+        <button class="btn danger" data-action="delete-shot" data-id="${escape(detail.id)}" ${detail.busy ? 'disabled' : ''}>${t(detail.deleteArmed ? 'Tap again to delete' : 'Delete')}</button>
       </div>` : ''}
       ${detail.rebuttalOpen && detail.id ? `<form class="rebuttal stored-rebuttal" data-action="reconsider-stored" data-id="${escape(detail.id)}">
-        <span class="label">What did it get wrong?</span>
+        <span class="label">${t('What did it get wrong?')}</span>
         <div class="rebuttal-chips">${REBUTTAL_OPTIONS.map((option) =>
           `<button class="chip${detail.rebuttalReasons?.includes(option.key) ? ' on' : ''}" type="button" data-action="stored-reason" data-reason="${option.key}">${option.label}</button>`
         ).join('')}</div>
         <textarea name="storedRebuttal" rows="3" placeholder="e.g. it was not sour; the finish was dry" ${detail.busy ? 'disabled' : ''}>${escape(detail.rebuttalText ?? '')}</textarea>
-        <button class="btn primary" type="submit" ${detail.busy ? 'disabled' : ''}>${detail.busy ? 'Rethinking…' : 'Reconsider'}</button>
+        <button class="btn primary" type="submit" ${detail.busy ? 'disabled' : ''}>${t(detail.busy ? 'Rethinking…' : 'Reconsider')}</button>
         ${detail.error ? `<p class="why err">${escape(detail.error)}</p>` : ''}
       </form>` : ''}
     </section>
@@ -1328,6 +1455,8 @@ export function renderShotDetail(detail: ShotDetailModel): string {
 // ---------------------------------------------------------------------------
 
 export interface SetupModel {
+  dial?: GrinderDial;
+  language?: string;
   provider: string;
   apiKey: string;
   model: string;
@@ -1363,7 +1492,7 @@ function renderModelField(model: SetupModel): string {
   const known = KNOWN_MODELS[model.provider as ProviderId] ?? [];
 
   if (model.provider === 'server') {
-    return `<label><span class="label">Model</span>
+    return `<label><span class="label">${t('Model')}</span>
       <input name="model" value="${escape(model.model)}" disabled placeholder="chosen on the Mac" />
       <small class="field-note">The Mac server picks this — set CREMA_MODEL there.</small>
     </label>`;
@@ -1380,7 +1509,7 @@ function renderModelField(model: SetupModel): string {
 
   const chosen = known.find((entry) => entry.id === model.model);
 
-  return `<label><span class="label">Model</span>
+  return `<label><span class="label">${t('Model')}</span>
     <select name="modelChoice" data-action="change-model">${options}</select>
     ${custom
       // The stored value may be a lone space — the sentinel that means "the
@@ -1401,20 +1530,32 @@ export function renderSetup(model: SetupModel): string {
   return `
     <section class="setup-intro">
       <header class="screen-heading">
-        <div><h1>Set up Crema</h1><p>Your grinder and AI provider stay on this tablet.</p></div>
-        <span class="pill ${model.ready ? 'ok' : 'off'}">${model.ready ? 'ready' : 'needs a key'}</span>
+        <div><h1>${t('Set up Crema')}</h1><p>${t('Your grinder and AI provider stay on this tablet.')}</p></div>
+        <span class="pill ${model.ready ? 'ok' : 'off'}">${t(model.ready ? 'ready' : 'needs a key')}</span>
       </header>
       <form class="setup" data-action="save-setup">
-        <section class="setup-block"><h2>Grinder</h2><div class="setup-fields">
-          <label><span class="label">Name</span><input name="grinderName" placeholder="e.g. Lagom 01" value="${escape(model.grinderName)}" /></label>
-          <label><span class="label">Dial range</span><input name="grinderRange" placeholder="e.g. 0.1–0.5 (optional)" value="${escape(model.grinderRange)}" /></label>
+        <section class="setup-block"><h2>${t('Grinder')}</h2><div class="setup-fields">
+          <label><span class="label">${t('Name')}</span><input name="grinderName" placeholder="e.g. Lagom 01" value="${escape(model.grinderName)}" /></label>
+          <label><span class="label">${t('Dial range')}</span><input name="grinderRange" placeholder="e.g. 0.1–0.5 (optional)" value="${escape(model.grinderRange)}" /></label>
+          <label><span class="label">${t('Adjustment')}</span><select name="dialMode">
+            <option value="stepless">${t('Stepless')}</option><option value="clicks"${model.dial?.mode === 'clicks' ? ' selected' : ''}>${t('Clicks')}</option></select></label>
+          <label><span class="label">${t('Finer direction')}</span><select name="dialFiner">
+            <option value="lower">${t('Lower numbers')}</option><option value="higher"${model.dial?.finer === 'higher' ? ' selected' : ''}>${t('Higher numbers')}</option></select></label>
+          <label data-click-field ${model.dial?.mode === 'clicks' ? '' : 'hidden'}><span class="label">${t('Dial units per click')}</span>
+            <input type="number" name="clickSize" min="0.0001" max="100" step="any" required value="${model.dial?.clickSize ?? defaultDial.clickSize}"></label>
         </div></section>
-        <section class="setup-block"><h2>Appearance</h2><div class="theme-pick">
+        <section class="setup-block"><h2>${t('Appearance')}</h2>
+          <label><span class="label">${t('Language')}</span>
+            <select name="language" data-action="change-language"><option value=""${model.language ? '' : ' selected'}>${t('Use device language')}</option>
+              ${Object.entries(languages).map(([code, name]) => `<option value="${code}"${model.language === code ? ' selected' : ''}>${name}</option>`).join('')}
+            </select>
+          </label>
+          <div class="theme-pick">
           ${(['dark', 'light'] as const).map((option) =>
-            `<button type="button" class="chip${model.theme === option ? ' on' : ''}" data-action="set-theme" data-value="${option}">${option === 'dark' ? 'Dark' : 'Light'}</button>`
+            `<button type="button" class="chip${model.theme === option ? ' on' : ''}" data-action="set-theme" data-value="${option}">${t(option === 'dark' ? 'Dark' : 'Light')}</button>`
           ).join('')}
         </div></section>
-        <section class="setup-block"><h2>AI provider</h2><p>The key goes only to the provider you choose&mdash;never to the machine gateway.${
+        <section class="setup-block"><h2>${t('AI provider')}</h2><p>${t('The key goes only to the provider you choose—never to the machine gateway.')}${
           model.provider === 'server'
             ? ' <b>Base URL must be the Mac\u2019s own address</b> — its Bonjour name (<code>http://your-mac.local:8877</code>) or LAN IP. <code>localhost</code> only works when the skin is running on that same Mac.'
             : ''
@@ -1424,9 +1565,9 @@ export function renderSetup(model: SetupModel): string {
             : ''
         }<div class="setup-fields provider-fields">
           <label><span class="label">Provider</span><select name="provider" data-action="change-provider">${options}</select></label>
-          <label><span class="label">API key${keyless ? ' (often not needed)' : ''}</span><span class="key-field"><input name="apiKey" type="${model.keyVisible ? 'text' : 'password'}" autocomplete="off" placeholder="${keyless ? 'leave blank if none' : 'paste your key'}" value="${escape(model.apiKey)}" /><button class="key-toggle" type="button" data-action="toggle-api-key" aria-label="${model.keyVisible ? 'Hide API key' : 'Show API key'}">${model.keyVisible ? 'Hide' : 'Show'}</button></span></label>
+          <label><span class="label">${t('API key')}${keyless ? ' (often not needed)' : ''}</span><span class="key-field"><input name="apiKey" type="${model.keyVisible ? 'text' : 'password'}" autocomplete="off" placeholder="${keyless ? 'leave blank if none' : 'paste your key'}" value="${escape(model.apiKey)}" /><button class="key-toggle" type="button" data-action="toggle-api-key" aria-label="${t(model.keyVisible ? 'Hide API key' : 'Show API key')}">${t(model.keyVisible ? 'Hide' : 'Show')}</button></span></label>
           ${renderModelField(model)}
-          <label><span class="label">Base URL${
+          <label><span class="label">${t('Base URL')}${
             model.provider === 'server' && model.baseUrl.trim() === '' ? ' <b class="needed">— required</b>' : ''
           }</span><input name="baseUrl" placeholder="${
             model.provider === 'server' ? 'http://your-mac.local:8877' : 'blank uses the provider default'
@@ -1438,7 +1579,7 @@ export function renderSetup(model: SetupModel): string {
           the tick below says so. What remains is the one action that is not
           automatic — actually calling the provider to see if it answers.
         -->
-        <div class="setup-save"><div class="setup-feedback">${model.testStatus ? `<span class="saved${model.testStatus.startsWith('Connected') ? '' : ' warn'}">${escape(model.testStatus)}</span>` : ''}${model.saved ? '<span class="saved">✓ Saved</span>' : ''}${model.storageBlocked ? '<span class="saved warn">This browser blocked storage, so settings will not persist.</span>' : ''}</div><button class="btn" type="button" data-action="test-ai" ${model.testing ? 'disabled' : ''}>${model.testing ? 'Testing…' : 'Test request'}</button></div>
+        <div class="setup-save"><div class="setup-feedback">${model.testStatus ? `<span class="saved${model.testStatus.startsWith('Connected') ? '' : ' warn'}">${escape(model.testStatus)}</span>` : ''}${model.saved ? `<span class="saved">${t('✓ Saved')}</span>` : ''}${model.storageBlocked ? `<span class="saved warn">${t('This browser blocked storage, so settings will not persist.')}</span>` : ''}</div><button class="btn" type="button" data-action="test-ai" ${model.testing ? 'disabled' : ''}>${t(model.testing ? 'Testing…' : 'Test request')}</button></div>
       </form>
     </section>`;
 }
@@ -1448,6 +1589,9 @@ export function renderSetup(model: SetupModel): string {
 // ---------------------------------------------------------------------------
 
 export interface RatingModel {
+  canChooseDaily?: boolean;
+  offerTasteGoal?: boolean;
+  comparison?: ShotComparison | null;
   rating: Rating;
   /** Null until a shot has actually been pulled. */
   shotSummary: string | null;
@@ -1457,10 +1601,23 @@ export interface RatingModel {
   grind?: number | null;
 }
 
+export function renderShotComparison(comparison: ShotComparison | null | undefined, selected?: string): string {
+  const { title, choices } = comparisonQuestion(comparison?.goal);
+  if (!comparison) return '';
+  const changes = `<p><span>${t(comparison.changes.length ? 'Changed since the last shot with this bag' : 'No recorded changes since the last shot with this bag')}</span>${comparison.changes.length ? ' · ' : ''}${comparison.changes.map(c => escape(changeText(c, translate))).join(' · ')}</p>`;
+  const buttons = `<div class="comparison-choices">${Object.entries(choices).map(([key, label]) =>
+          `<button type="button" class="chip${selected === key ? ' on' : ''}" data-action="compare-outcome" data-value="${key}" aria-pressed="${selected === key}">${t(label)}</button>`
+        ).join('')}</div>`;
+  const question = `<h3>${t(title)}</h3>`;
+  return `<section class="shot-comparison">${comparison.settled
+    ? `<h3>${t('Taste goal reached')}</h3>${changes}<details${selected ? ' open' : ''}><summary>${t('Update taste feedback')}</summary>${question}${buttons}</details>`
+    : question + changes + buttons}</section>`;
+}
+
 export function renderRating(model: RatingModel): string {
   if (model.shotSummary === null) {
-    return `<section class="card"><header><h2>How was that shot?</h2></header>
-      <p class="empty">Pull a shot and the questionnaire opens here. Four taps and a score.</p></section>`;
+    return `<section class="card"><header><h2>${t('How was that shot?')}</h2></header>
+      <p class="empty">${t('Pull a shot and the questionnaire opens here. Four taps and a score.')}</p></section>`;
   }
 
   const groups = RATING_QUESTIONS.map((question) => {
@@ -1468,10 +1625,10 @@ export function renderRating(model: RatingModel): string {
     const chips = question.options
       .map(
         (option) =>
-          `<button class="chip${option === chosen ? ' on' : ''}" data-action="rate" data-key="${question.key}" data-value="${escape(option)}">${escape(option)}</button>`
+          `<button class="chip${option === chosen ? ' on' : ''}" data-action="rate" data-key="${question.key}" data-value="${escape(option)}">${t(option)}</button>`
       )
       .join('');
-    return `<div class="qrow"><span class="label">${escape(question.label)}</span><div class="chips">${chips}</div></div>`;
+    return `<div class="qrow"><span class="label">${t(question.label)}</span><div class="chips">${chips}</div></div>`;
   }).join('');
 
   const scores = SCORES.map(
@@ -1482,26 +1639,37 @@ export function renderRating(model: RatingModel): string {
   return `
     <section class="card">
       <header>
-        <h2>How was that shot?</h2>
+        <h2>${t('How was that shot?')}</h2>
         <span class="label">${escape(model.shotSummary)}</span>
+        ${model.canChooseDaily ? `<button class="btn" data-action="daily-pending" ${model.asking ? 'disabled' : ''}>${t('This bag is dialed in')}</button>` : ''}
       </header>
+      <div class="rating-questions">
+      ${model.offerTasteGoal ? `<section class="bag-goal">
+        <h3>${t('What would you like from this bag?')}</h3>
+        <p>${t('Choose one taste goal for AI advice, or leave it open.')}</p>
+        <div class="comparison-choices">${Object.entries(tasteGoals).map(([key, label]) =>
+          `<button type="button" class="chip${model.rating.tasteGoal === key ? ' on' : ''}" data-action="taste-goal" data-value="${key}" aria-pressed="${model.rating.tasteGoal === key}">${t(label)}</button>`
+        ).join('')}</div></section>` : ''}
+      <div data-shot-comparison>${renderShotComparison(model.comparison, model.rating.comparison?.outcome)}</div>
       <div class="pending-grind">
-        <span class="label">Grind used</span>
-        <button class="step" data-action="pending-grind" data-step="-0.05" aria-label="record a finer grind">−</button>
-        <strong>${escape(model.grind === null || model.grind === undefined ? 'Not set' : formatGrind(model.grind))}</strong>
-        <button class="step" data-action="pending-grind" data-step="0.05" aria-label="record a coarser grind">+</button>
+        <span class="label">${t('Grind used')}</span>
+        <button class="step" data-action="pending-grind" data-step="-0.05" aria-label="${t('Decrease recorded dial')}">−</button>
+        <input type="number" inputmode="decimal" min="0" step="any" data-action="actual-grind" aria-label="${t('Grind used')}" value="${model.grind ?? ''}" placeholder="—" />
+        <button class="step" data-action="pending-grind" data-step="0.05" aria-label="${t('Increase recorded dial')}">+</button>
       </div>
       ${groups}
-      <div class="qrow"><span class="label">Score</span><div class="chips">${scores}</div></div>
+      <div class="qrow"><span class="label">${t('Score')}</span><div class="chips">${scores}</div></div>
       ${model.error ? `<p class="why err">${escape(model.error)}</p>` : ''}
+      </div>
       <div class="rating-footer">
-        <button class="btn danger" data-action="discard-shot" ${model.asking ? 'disabled' : ''}>Discard</button>
+        <button class="btn danger" data-action="discard-shot" ${model.asking ? 'disabled' : ''}>${t('Discard')}</button>
         <div class="actions">
-          <button class="btn" data-action="save-rating" ${model.asking || model.rating.score === null ? 'disabled' : ''}>Save without AI</button>
-          <button class="btn primary" data-action="get-advice" ${model.asking || model.rating.score === null ? 'disabled' : ''}>
-            ${model.asking ? 'Asking…' : 'Get advice'}
+          <button class="btn" data-action="skip-dial-in" ${model.asking ? 'disabled' : ''}>${t('Skip this shot for dial-in')}</button>
+          <button class="btn" data-action="save-rating" ${model.asking || !isRated(model.rating) ? 'disabled' : ''}>${t('Save without AI')}</button>
+          <button class="btn primary" data-action="get-advice" ${model.asking || !isRated(model.rating) ? 'disabled' : ''}>
+            ${t(model.asking ? 'Asking…' : 'Get advice')}
           </button>
-          ${model.ready ? '' : '<span class="saved warn">Add an API key in Settings first.</span>'}
+          ${model.ready ? '' : `<span class="saved warn">${t('Add an API key in Settings first.')}</span>`}
         </div>
       </div>
     </section>`;
@@ -1523,11 +1691,11 @@ export interface LiveModel {
 export function renderLive(model: LiveModel): string {
   return `
     <section class="live-metrics" aria-label="Live espresso measurements">
-      <div><span class="label">Time</span><b class="num">${Math.round(model.elapsedS)}s</b></div>
-      <div><span class="label">Pressure bar</span><b class="num pressure">${model.pressureBar.toFixed(1)}</b></div>
-      <div><span class="label">Flow mL/s</span><b class="num flow">${model.flowMlS.toFixed(1)}</b></div>
-      <div><span class="label">In cup</span><b class="num weight">${model.weightG === null ? '—' : `${model.weightG.toFixed(1)}g`}</b></div>
-      <div class="phase"><span class="label">Phase</span><b>${escape(model.phase ?? '')}</b></div>
+      <div><span class="label">${t('Time')}</span><b class="num">${Math.round(model.elapsedS)}s</b></div>
+      <div><span class="label">${t('Pressure bar')}</span><b class="num pressure">${model.pressureBar.toFixed(1)}</b></div>
+      <div><span class="label">${t('Flow mL/s')}</span><b class="num flow">${model.flowMlS.toFixed(1)}</b></div>
+      <div><span class="label">${t('In cup')}</span><b class="num weight">${model.weightG === null ? '—' : `${model.weightG.toFixed(1)}g`}</b></div>
+      <div class="phase"><span class="label">${t('Phase')}</span><b>${escape(model.phase ?? '')}</b></div>
     </section>`;
 }
 
@@ -1554,7 +1722,7 @@ export function isRunningMachineState(machineState: string | null): boolean {
 export function renderGhcStop(machineState: string, busy: boolean): string {
   return `
     <div class="grind-card ghc-stop-card">
-      <button class="ghc-stop" data-action="machine" data-state="idle" ${busy ? 'disabled' : ''}>Stop</button>
+      <button class="ghc-stop" data-action="machine" data-state="idle" ${busy ? 'disabled' : ''}>${t('Stop')}</button>
       <span>${escape(machineState)} running</span>
     </div>`;
 }
@@ -1582,14 +1750,14 @@ export function renderActionBar(model: ActionBarModel): string {
     if (model.hasGhc) return '<div class="actionbar"></div>';
     return `
       <div class="actionbar">
-        <button class="act stop" data-action="machine" data-state="idle" ${model.busy ? 'disabled' : ''}>Stop</button>
+        <button class="act stop" data-action="machine" data-state="idle" ${model.busy ? 'disabled' : ''}>${t('Stop')}</button>
         <span class="actnote">${escape(model.machineState!)} running</span>
       </div>`;
   }
 
   const buttons = model.hasGhc ? '' : MACHINE_ACTIONS.map(
     (action) =>
-      `<button class="act" data-action="machine" data-state="${action.state}" ${connected && !asleep && !model.busy ? '' : 'disabled'}>${escape(action.label)}</button>`
+      `<button class="act" data-action="machine" data-state="${action.state}" ${connected && !asleep && !model.busy ? '' : 'disabled'}>${t(action.label)}</button>`
   ).join('');
 
   // Sleep/Wake is not here: it sits in the header strip with the other
@@ -1605,7 +1773,7 @@ export function renderActionBar(model: ActionBarModel): string {
     <div class="actionbar">
       ${buttons}
       <span class="spacer"></span>
-      ${connected ? '' : '<span class="actnote">no machine connected</span>'}
+      ${connected ? '' : `<span class="actnote">${t('no machine connected')}</span>`}
     </div>`;
 }
 
@@ -1623,11 +1791,11 @@ export interface WaterModel {
 function waterCell(label: string, unit: string, group: string, field: string, value: number | null, step: number): string {
   return `
     <div class="cell">
-      <span class="label">${escape(label)}${unit ? ` (${escape(unit)})` : ''}</span>
+      <span class="label">${t(label)}${unit ? ` (${escape(unit)})` : ''}</span>
       <div class="row">
-        <button class="step" data-action="water-dec" data-group="${group}" data-field="${field}" data-step="${step}" aria-label="decrease ${label}">−</button>
+        <button class="step" data-action="water-dec" data-group="${group}" data-field="${field}" data-step="${step}" aria-label="${t('decrease')} ${t(label)}">−</button>
         <span class="value">${value === null ? '—' : escape(value.toFixed(step < 1 ? 1 : 0))}</span>
-        <button class="step" data-action="water-inc" data-group="${group}" data-field="${field}" data-step="${step}" aria-label="increase ${label}">+</button>
+        <button class="step" data-action="water-inc" data-group="${group}" data-field="${field}" data-step="${step}" aria-label="${t('increase')} ${t(label)}">+</button>
       </div>
     </div>`;
 }
@@ -1639,9 +1807,9 @@ function waterCell(label: string, unit: string, group: string, field: string, va
  */
 export function renderWater(model: WaterModel): string {
   return `
-    <section class="machine-settings"><header class="section-heading"><div><h2>Machine settings</h2><p>Steam, hot water, and flush defaults.</p></div></header><div class="water-grid">
+    <section class="machine-settings"><header class="section-heading"><div><h2>${t('Machine settings')}</h2><p>${t('Steam, hot water, and flush defaults.')}</p></div></header><div class="water-grid">
     <section class="card water-card">
-      <header><h2>Steam</h2><span class="label">for milk drinks</span></header>
+      <header><h2>${t('Steam')}</h2><span class="label">for milk drinks</span></header>
       <div class="recipe">
         ${waterCell('Temp', '°C', 'steamSettings', 'targetTemperature', model.steam.targetTemperature, 1)}
         ${waterCell('Time', 's', 'steamSettings', 'duration', model.steam.duration, 1)}
@@ -1649,7 +1817,7 @@ export function renderWater(model: WaterModel): string {
       </div>
     </section>
     <section class="card water-card">
-      <header><h2>Hot water</h2><span class="label">for americanos and tea</span></header>
+      <header><h2>${t('Hot water')}</h2><span class="label">for americanos and tea</span></header>
       <div class="recipe">
         ${waterCell('Temp', '°C', 'hotWaterData', 'targetTemperature', model.hotWater.targetTemperature, 1)}
         ${waterCell('Volume', 'ml', 'hotWaterData', 'volume', model.hotWater.volume, 5)}
@@ -1658,7 +1826,7 @@ export function renderWater(model: WaterModel): string {
       </div>
     </section>
     <section class="card water-card">
-      <header><h2>Flush</h2><span class="label">rinsing the group</span></header>
+      <header><h2>${t('Flush')}</h2><span class="label">rinsing the group</span></header>
       <div class="recipe">
         ${waterCell('Temp', '°C', 'rinseData', 'targetTemperature', model.rinse.targetTemperature, 1)}
         ${waterCell('Time', 's', 'rinseData', 'duration', model.rinse.duration, 1)}

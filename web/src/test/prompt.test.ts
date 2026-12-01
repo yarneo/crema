@@ -60,6 +60,16 @@ test('the taste answers are included', () => {
   assert.match(prompt, /score=2\/5/);
 });
 
+test('a first-shot goal can be submitted alone and stays separate from observed taste', () => {
+  const rating = { ...EMPTY_RATING, tasteGoal: 'sweetness' as const };
+  assert.equal(isRated(rating), true);
+  assert.equal(describeRating(rating), '');
+  const prompt = buildPrompt({ ...request, rating, tasteGoal: rating.tasteGoal }, NOW);
+  assert.match(prompt, /Tasted: not rated/);
+  assert.match(prompt, /Taste goal for this bag: More sweetness/);
+  assert.doesNotMatch(buildPrompt(request, NOW), /Taste goal for this bag:/);
+});
+
 test('an unrated shot says so rather than omitting the line', () => {
   const prompt = buildPrompt({ ...request, rating: { ...EMPTY_RATING } }, NOW);
   assert.match(prompt, /Tasted: not rated/);

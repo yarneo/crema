@@ -40,8 +40,7 @@ def _generate_advice(shot_id: int) -> None:
     if not shot:
         return
     payload = shot["payload"]
-    bean_name = payload.get("bean", {}).get("name")
-    previous = [s for s in store.recent_shots(limit=8, bean=bean_name) if s["id"] != shot_id]
+    previous = store.previous_for_bag(shot_id, payload.get("bean", {}))
     try:
         prompt = prompting.build_prompt(payload, previous)
         advice = claude_client.ask_json(prompt)
@@ -58,6 +57,17 @@ def post_shot(payload: dict, background: BackgroundTasks):
     shot_id = store.insert_shot(payload)
     background.add_task(_generate_advice, shot_id)
     return {"shot_id": shot_id, "status": "pending"}
+
+
+@app.post("/shot/history")
+def archive_shot(payload: dict):
+    record = prompting.sanitize_payload(payload)
+    answers = record.get("answers") or {}
+    key = answers.get("crema_archive_key")
+    history_only = answers.get("skip_dial_in") == 1 or answers.get("daily_log") == 1
+    if not isinstance(key, str) or not key or not history_only:
+        raise HTTPException(400, "missing history-only shot marker or identifier")
+    return {"shot_id": store.archive_shot(record, key), "status": "saved"}
 
 
 @app.get("/advice/{shot_id}")

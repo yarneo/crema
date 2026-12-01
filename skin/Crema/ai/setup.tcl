@@ -87,24 +87,25 @@ namespace eval ::crema::pages::crema_setup {
 		set L $Lx
 		set R [expr {$L + $colW}]
 
-		dui add dtext $page $L 120 -text "Set up Crema" \
+		dui add dtext $page $L 120 -text [::crema::tr "Set up Crema"] \
 			-font_family "Mazzard SemiBold" -font_size 50 \
 			-fill [::theme background_text] -anchor w
-		dui add dtext $page $L 205 -text "Two things and you're brewing: your grinder, and how Crema reaches the AI." \
+		dui add dtext $page $L 205 -text [::crema::tr "Two things and you're brewing: your grinder, and how Crema reaches the AI."] \
 			-font_size 22 -fill [::theme muted] -anchor w
 
 		# ---- grinder (name | espresso dial range) --------------------
-		dui add dtext $page $L 320 -text "GRINDER" -font_family "Mazzard Medium" \
+		dui add dtext $page $L 320 -text [::crema::tr "GRINDER"] -font_family "Mazzard Medium" \
 			-font_size 16 -fill [::theme muted] -anchor w
-		dui add dtext $page 1720 320 -text "ESPRESSO DIAL RANGE (optional)" -font_family "Mazzard Medium" \
+		dui add dtext $page 1720 320 -text [::crema::tr "ESPRESSO DIAL RANGE (optional)"] -font_family "Mazzard Medium" \
 			-font_size 16 -fill [::theme muted] -anchor w
 		field $page ent_grinder $L 358 1560 100 {::crema_settings(grinder_name)}
 		field $page ent_range 1720 358 720 100 {::crema_settings(grinder_range)}
-		dui add dtext $page $L 508 -text "Name + your dial range (e.g. 0.4-1.0), so the AI sizes grind moves to your grinder." \
-			-font_size 17 -fill [::theme muted] -anchor w -width $colW
+		dui add dbutton $page $L 472 1190 557 -tags setup_dial -shape round -radius 16 -fill [::theme button] \
+			-label [::crema::tr "Grinder dial settings"] -label_pos {0.5 0.5} -label_font_size 19 -label_fill [::theme background_text] \
+			-command {dui page load crema_dial}
 
 		# ---- provider ------------------------------------------------
-		dui add dtext $page $L 588 -text "AI PROVIDER" -font_family "Mazzard Medium" \
+		dui add dtext $page $L 588 -text [::crema::tr "AI PROVIDER"] -font_family "Mazzard Medium" \
 			-font_size 16 -fill [::theme muted] -anchor w
 		variable providers
 		variable layout
@@ -127,21 +128,21 @@ namespace eval ::crema::pages::crema_setup {
 			-fill [::theme muted] -anchor nw -width $colW
 
 		# ---- key -----------------------------------------------------
-		dui add dtext $page $L 1010 -text "API KEY" -tags lbl_key \
+		dui add dtext $page $L 1010 -text [::crema::tr "API KEY"] -tags lbl_key \
 			-font_family "Mazzard Medium" -font_size 16 -fill [::theme muted] -anchor w
 		field $page ent_key $L 1048 [expr {$colW - 150}] 100 {::crema_settings(ai_api_key)} "*"
 		# show/hide toggle - a ~100-char key is impossible to proofread masked
 		dui add dbutton $page [expr {$L + $colW - 130}] 1048 $R 1148 -tags setup_eye \
-			-shape outline -outline [::theme card_outline] -arc_offset 16 -label "Show" \
+			-shape outline -outline [::theme card_outline] -arc_offset 16 -label [::crema::tr "Show"] \
 			-label_pos {0.5 0.5} -label_font_size 20 -label_fill [::theme muted] \
 			-command ::crema::pages::crema_setup::toggle_key
 
 		# ---- base url / model row ------------------------------------
 		set rx [expr {$L + $bw + $gap}]
-		dui add dtext $page $L 1200 -text "BASE URL" -tags lbl_url \
+		dui add dtext $page $L 1200 -text [::crema::tr "BASE URL"] -tags lbl_url \
 			-font_family "Mazzard Medium" -font_size 16 -fill [::theme muted] -anchor w
 		field $page ent_url $L 1238 $bw 100 {::crema_settings(ai_base_url)}
-		dui add dtext $page $rx 1200 -text "MODEL (optional)" -tags lbl_model \
+		dui add dtext $page $rx 1200 -text [::crema::tr "MODEL (optional)"] -tags lbl_model \
 			-font_family "Mazzard Medium" -font_size 16 -fill [::theme muted] -anchor w
 		field $page ent_model $rx 1238 $bw 100 {::crema_settings(ai_model)}
 
@@ -157,13 +158,13 @@ namespace eval ::crema::pages::crema_setup {
 			-font_size 18 -fill [::theme muted] -anchor nw -width 1010
 
 		dui add dbutton $page 1430 1430 1770 1580 -tags setup_test -shape outline \
-			-outline [::theme card_outline] -arc_offset 24 -label "Test" -label_pos {0.5 0.5} \
+			-outline [::theme card_outline] -arc_offset 24 -label [::crema::tr "Test"] -label_pos {0.5 0.5} \
 			-label_font_family "Mazzard SemiBold" -label_font_size 24 \
 			-label_fill [::theme background_text] \
 			-command ::crema::pages::crema_setup::test
 
 		dui add dbutton $page 1830 1430 $R 1580 -tags setup_done -shape round -radius 24 \
-			-fill [::theme accent] -label "Save & continue" -label_pos {0.5 0.5} \
+			-fill [::theme accent] -label [::crema::tr "Save & continue"] -label_pos {0.5 0.5} \
 			-label_font_family "Mazzard SemiBold" -label_font_size 26 \
 			-label_fill [::theme accent_text] \
 			-command ::crema::pages::crema_setup::done
@@ -186,8 +187,8 @@ namespace eval ::crema::pages::crema_setup {
 				-fill [expr {$sel ? [::theme accent_text] : [::theme background_text]}] }
 		}
 		catch { dui item config $page setup_help -text $help($eff) }
-		catch { dui item config $page lbl_key -text $key_label($eff) }
-		catch { dui item config $page lbl_url -text $url_label($eff) }
+		catch { dui item config $page lbl_key -text [::crema::tr $key_label($eff)] }
+		catch { dui item config $page lbl_url -text [::crema::tr $url_label($eff)] }
 	}
 
 	# reveal / mask the API key so a long pasted key can be proofread
@@ -197,7 +198,7 @@ namespace eval ::crema::pages::crema_setup {
 		set key_shown [expr {!$key_shown}]
 		set page [namespace tail [namespace current]]
 		catch { dui item config $page ent_key -show [expr {$key_shown ? "" : "*"}] }
-		catch { dui item config $page setup_eye-lbl -text [expr {$key_shown ? "Hide" : "Show"}] }
+		catch { dui item config $page setup_eye-lbl -text [::crema::tr [expr {$key_shown ? "Hide" : "Show"}]] }
 	}
 
 	# fire one tiny request to confirm the key/server works, before committing
@@ -261,7 +262,59 @@ namespace eval ::crema::pages::crema_setup {
 	}
 }
 
+namespace eval ::crema::pages::crema_dial {
+	variable widgets; array set widgets {}
+	variable edit_size 1
+
+	proc setup {} {
+		set page crema_dial
+		foreach {x y text size} {120 110 {Grinder dial settings} 42 120 345 Adjustment 24 120 650 {Finer direction} 24} {
+			dui add dtext $page $x $y -text [::crema::tr $text] -font_family "Mazzard Medium" -font_size $size -anchor w -fill [::theme background_text]
+		}
+		foreach {key label x y end pref} {
+			stepless Stepless 120 415 685 grinder_mode clicks Clicks 735 415 1300 grinder_mode
+			lower {Lower numbers} 120 715 685 grinder_finer higher {Higher numbers} 735 715 1300 grinder_finer
+		} {
+			dui add dbutton $page $x $y $end [expr {$y+130}] -tags dial_$key -shape round -radius 24 \
+				-fill [::theme button] -label [::crema::tr $label] -label_pos {0.5 0.5} -label_font_size 24 -command [list [namespace current]::pick $pref $key]
+		}
+		dui add dtext $page 1500 345 -tags dial_size_title -text [::crema::tr "Dial units per click"] -font_size 24 -anchor w -fill [::theme background_text]
+		dui add dbutton $page 1500 415 2100 545 -tags dial_size -shape outline -outline [::theme card_outline] -arc_offset 24 \
+			-label "1" -label_pos {0.5 0.5} -label_font_size 27 -label_fill [::theme accent] -command [namespace current]::edit
+		dui add dbutton $page 1770 1300 2410 1430 -shape round -radius 24 -fill [::theme accent] -label [::crema::tr "Done"] \
+			-label_fill [::theme accent_text] -label_font_size 24 -label_pos {0.5 0.5} -command {dui page load crema_setup}
+	}
+	proc pick {pref key} {
+		set ::crema_settings($pref) $key
+		if {[info exists ::crema::advisor::advice(raw)]} {
+			::crema::advisor::ingest_advice $::crema::advisor::advice(raw) $::crema::advisor::advice(grind_base)
+		}
+		::crema::save_settings
+		show
+	}
+	proc edit {} {
+		variable edit_size [::crema::dial_step]
+		dui page open_dialog dui_number_editor [namespace current]::edit_size -n_decimals 4 -min 0.0001 -max 100 \
+			-smallincrement 0.01 -bigincrement 1 -page_title [::crema::tr "Dial units per click"] -return_callback [namespace current]::save_size
+	}
+	proc save_size {size} {
+		if {[string is double -strict $size] && $size >= 0.0001 && $size <= 100} {pick grinder_click [::crema::dial_number $size]}
+	}
+	proc show {args} {
+		foreach key {stepless clicks lower higher} {
+			set on [expr {$key eq $::crema_settings(grinder_mode) || $key eq $::crema_settings(grinder_finer)}]
+			dui item config crema_dial dial_${key}-btn -fill [expr {$on ? [::theme accent] : [::theme button]}]
+			dui item config crema_dial dial_${key}-lbl -fill [expr {$on ? [::theme accent_text] : [::theme background_text]}]
+		}
+		set state [expr {$::crema_settings(grinder_mode) eq "clicks" ? "normal" : "hidden"}]
+		dui item config crema_dial dial_size* -state $state
+		dui item config crema_dial dial_size_title -state $state
+		dui item config crema_dial dial_size-lbl -text [::crema::dial_step]
+	}
+}
+
 proc ::crema::pages::setup_init {} {
+	dui page add crema_dial -namespace ::crema::pages::crema_dial
 	dui page add crema_setup -namespace ::crema::pages::crema_setup
 }
 

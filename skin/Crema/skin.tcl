@@ -75,6 +75,7 @@ source "[skin_directory]/theme.tcl"
 init_MimojaCafe_dui_theme
 
 # Settings Page
+source "[skin_directory]/ai/i18n.tcl"
 source "[skin_directory]/interfaces/default_settings_screen.tcl"
 
 # Return from screensaver
@@ -626,6 +627,7 @@ source "[skin_directory]/ai/dashboard.tcl"
 source "[skin_directory]/ai/home.tcl"
 source "[skin_directory]/ai/shot_detail.tcl"
 ::crema::load_settings
+after 2000 ::crema::advisor::flush_daily
 ::crema::pages::init
 if {[info exists ::env(CREMA_SELFTEST)]} {
 	source "[skin_directory]/ai/selftest.tcl"

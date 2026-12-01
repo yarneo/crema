@@ -11,6 +11,7 @@
  * a preference must still start.
  */
 
+import { validDial, type GrinderDial } from './domain/grind.ts';
 import { PROVIDERS, type ProviderConfig, type ProviderId } from './advice/provider.ts';
 
 const KEY = 'crema.settings.v1';
@@ -28,8 +29,10 @@ export interface CremaSettings extends ProviderConfig {
   grinderName: string;
   /** Optional, e.g. "0.1-0.5". Used to size moves, never to clamp them. */
   grinderRange: string;
+  dial?: GrinderDial;
   /** Dark is the default, as in the Tcl skin; light is its `theme_variant`. */
   theme: Theme;
+  language: string;
 }
 
 export const THEMES = ['dark', 'light'] as const;
@@ -42,7 +45,8 @@ export const DEFAULT_SETTINGS: CremaSettings = {
   baseUrl: '',
   grinderName: '',
   grinderRange: '',
-  theme: 'dark'
+  theme: 'dark',
+  language: ''
 };
 
 function isProvider(value: unknown): value is ProviderId {
@@ -67,6 +71,8 @@ export function loadSettings(): CremaSettings {
       baseUrl: str('baseUrl'),
       grinderName: str('grinderName'),
       grinderRange: str('grinderRange'),
+      ...(validDial(record.dial) ? { dial: record.dial } : {}),
+      language: str('language'),
       theme: record['theme'] === 'light' ? 'light' : 'dark'
     };
   } catch {

@@ -10,8 +10,11 @@
  * know about and the records are fetched for the bean being looked at.
  */
 
-import type { Gateway } from './gateway/client.ts';
-import { EMPTY_RATING, type Rating } from './domain/rating.ts';
+import type { BagLocks } from './advice/bag-locks.ts';
+import { dialInShots, isGoalFit, type GoalFit, sameCoffee } from './domain/shot-comparison.ts';
+import { GatewayError, type Gateway } from './gateway/client.ts';
+import { EMPTY_RATING, isRated, type Rating, type TasteGoal } from './domain/rating.ts';
+import type { WorkflowWire, WorkflowContextWire } from './gateway/types.ts';
 import type { Profile } from './domain/profile.ts';
 import type { Recipe } from './domain/recipe.ts';
 import type { Advice } from './advice/schema.ts';
@@ -37,6 +40,11 @@ export interface ShotRecord {
   };
   recipe: Recipe;
   rating: Rating;
+  firstForBag?: boolean;
+  skipDialIn?: boolean;
+  /** Inherited from an earlier shot. This alone does not count as rating this cup. */
+  bagTasteGoal?: TasteGoal;
+  bagGoalFit?: GoalFit;
   /** The barista deliberately postponed this rating; do not reopen it at boot. */
   deferred?: boolean;
   finalYieldG: number | null;
@@ -50,6 +58,13 @@ export interface ShotRecord {
   advice: { summary: string; diagnosis: string; full?: Advice } | null;
   /** Which fields we actually applied afterwards, for honest attribution. */
   applied: string[];
+  /** Profile steps recorded at brew time, including revisions with the same title. */
+  setupVerified?: boolean;
+  grinderModel?: string | null;
+  brewedSteps?: Profile['steps'];
+  brewedProfile?: Profile;
+  brewedContext?: WorkflowContextWire;
+  correctedGrind?: number;
   /** The next-shot setup after Apply; kept separate from what this shot used. */
   appliedRecipe?: Recipe;
   appliedProfileId?: string;
@@ -60,7 +75,13 @@ export interface ShotIndex {
   ids: string[];
 }
 
+export interface DailyRecipe {
+  shotId: string;
+  setup: Awaited<ReturnType<typeof import('./domain/replay.ts').recordedSetup>>;
+}
+
 export interface BeanDialIn {
+  batchId?: string | null;
   recipe: Recipe;
   profileId?: string;
   profile?: Profile;
@@ -86,6 +107,7 @@ export interface SettingsMirror {
   baseUrl: string;
   grinderName: string;
   grinderRange: string;
+  dial?: import('./domain/grind.ts').GrinderDial;
   theme: string;
 }
 
@@ -125,6 +147,45 @@ export class Store {
     }
   }
 
+  async dailyRecipe(batch?: string | null): Promise<DailyRecipe | null> {
+    if (!batch) return null;
+    try {
+      const { recipe } = await this.gateway.request<{recipe: DailyRecipe | null}>(this.key('daily-' + batch), {cache: 'no-store'});
+      if (recipe !== null && (!recipe?.shotId || !recipe.setup?.profile?.steps?.length || recipe.setup.context?.beanBatchId !== batch))
+        throw new Error('Could not read the daily recipe for this bag.');
+      return recipe;
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async saveDailyRecipe(batch: string, recipe: DailyRecipe | null): Promise<void> {
+    if (!await this.set('daily-' + batch, {recipe})) throw new Error('Could not save the daily recipe.');
+    const saved = await this.dailyRecipe(batch);
+    if ((saved?.shotId ?? null) !== (recipe?.shotId ?? null)) throw new Error('Could not verify the daily recipe.');
+  }
+
+  async readBagLocks(batch?: string | null): Promise<BagLocks> {
+    if (!batch) return {};
+    const locks: BagLocks = {};
+    await Promise.all((['doseG', 'grind'] as const).map(async field => {
+      try {
+        const saved = await this.gateway.request<{value: number | null}>(this.key('fixed-' + field + '-' + batch), {cache: 'no-store'});
+        if (saved.value === null) return;
+        if (!Number.isFinite(saved.value) || saved.value <= 0) throw new Error('Invalid fixed setting for this bag.');
+        locks[field] = saved.value;
+      } catch (err) {
+        if (!(err instanceof GatewayError && err.status === 404)) throw err;
+      }
+    }));
+    return locks;
+  }
+
+  async setBagLock(batch: string, field: 'doseG' | 'grind', value: number | null): Promise<void> {
+    if (!await this.set('fixed-' + field + '-' + batch, { value })) throw new Error('Could not save the fixed setting.');
+  }
+
   async readIndex(): Promise<string[]> {
     const index = await this.get<ShotIndex>(INDEX_KEY);
     return Array.isArray(index?.ids) ? index!.ids : [];
@@ -139,6 +200,82 @@ export class Store {
     const ids = (await this.readIndex()).slice(-limit).reverse();
     const records = await Promise.all(ids.map((id) => this.readShot(id)));
     return records.filter((r): r is ShotRecord => r !== null);
+  }
+
+  /** Also check records outside the recent dashboard when a bag is revisited. */
+  async identifyBag(record: ShotRecord, recent: readonly ShotRecord[]): Promise<ShotRecord | null> {
+    if (!record.bean.name?.trim() && !record.bean.beanId && !record.bean.batchId) {
+      record.firstForBag = false;
+      return null;
+    }
+    const matches = (r: ShotRecord) => !r.skipDialIn && r.id !== record.id && r.at < record.at && sameCoffee(record.bean, r.bean);
+    let previous = dialInShots(recent).find(matches);
+    if (!previous) {
+      const known = new Set([record.id, ...recent.map(r => r.id)]);
+      const older = (await this.readIndex()).filter(id => !known.has(id)).reverse();
+      for (let i = 0; !previous && i < older.length; i += 16) {
+        const batch = await Promise.all(older.slice(i, i + 16).map(id => this.readShot(id)));
+        previous = batch.find((r): r is ShotRecord => r !== null && matches(r));
+      }
+    }
+    record.firstForBag = !previous;
+    record.bagGoalFit = undefined;
+    record.bagTasteGoal = previous?.rating.tasteGoal ?? previous?.bagTasteGoal;
+    if (previous && record.bagTasteGoal) {
+      const last = previous.rating.comparison;
+      record.bagGoalFit = last?.goal === record.bagTasteGoal && isGoalFit(last.outcome)
+        ? last.outcome : previous.bagGoalFit;
+    }
+    return previous ?? null;
+  }
+
+  /** Load older bag history only when its recap is opened. */
+  async bagHistory(batchId: string, recent: readonly ShotRecord[]): Promise<ShotRecord[]> {
+    const cached = new Map(recent.map(record => [record.id, record]));
+    const ids = await this.readIndex();
+    const bag: ShotRecord[] = [];
+    for (let i = 0; i < ids.length; i += 16) {
+      const page = await Promise.all(ids.slice(i, i + 16).map(id => cached.get(id) ?? this.readShot(id)));
+      for (const record of page) if (record?.bean.batchId === batchId) bag.push(record);
+    }
+    return bag.sort((a, b) => b.at - a.at);
+  }
+
+  /** A temporary gateway failure must not make an existing bag look unused. */
+  async hasShotForBag(batch: string, recent: readonly ShotRecord[]): Promise<boolean> {
+    if (recent.some(r => r.bean.batchId === batch)) return true;
+    const missingIsEmpty = async <T>(key: string) => {
+      try { return await this.gateway.request<T>(this.key(key)); }
+      catch (err) { if (err instanceof GatewayError && err.status === 404) return null; throw err; }
+    };
+    const known = new Set(recent.map(r => r.id));
+    const index = await missingIsEmpty<ShotIndex>(INDEX_KEY);
+    const ids = (index?.ids ?? []).filter(id => !known.has(id)).reverse();
+    for (let i = 0; i < ids.length; i += 16) {
+      const page = await Promise.all(ids.slice(i, i + 16).map(id => missingIsEmpty<ShotRecord>(`shot-${id}`)));
+      if (page.some(r => r?.bean.batchId === batch)) return true;
+    }
+    return false;
+  }
+
+  readBagStart(batch: string) {
+    return this.get<{ source: string | null; setup: Pick<WorkflowWire, 'profile' | 'context'> }>(`bag-start-${batch}`);
+  }
+
+  saveBagStart(batch: string, source: string | null, workflow: WorkflowWire) {
+    return this.set(`bag-start-${batch}`, { source, setup: { profile: workflow.profile, context: workflow.context } });
+  }
+
+  async bestShot(batchId: string): Promise<ShotRecord | null> {
+    const choice = await this.get<{ id: string }>(`best-shot-${batchId}`);
+    const shot = choice?.id ? await this.readShot(choice.id) : null;
+    return shot?.bean.batchId === batchId ? shot : null;
+  }
+
+  async keepBestShot(shot: ShotRecord): Promise<boolean> {
+    const bag = shot.bean.batchId;
+    if (!bag || !await this.set(`best-shot-${bag}`, { id: shot.id })) return false;
+    return (await this.bestShot(bag))?.id === shot.id;
   }
 
   readBeanDialIn(beanId: string): Promise<BeanDialIn | null> {
@@ -243,8 +380,8 @@ const PENDING_RATING_MAX_AGE_MS = 30 * 60 * 1000;
 export function needsRating(record: ShotRecord, now = Date.now()): boolean {
   const age = now - record.at;
   return (
-    record.deferred !== true &&
-    (record.rating?.score ?? null) === null &&
+    !record.skipDialIn && record.deferred !== true &&
+    (!record.rating || !isRated(record.rating)) &&
     age >= 0 &&
     age <= PENDING_RATING_MAX_AGE_MS &&
     hasCurves(record)

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { coerceNumber, extractJsonObject, parseAdvice, readEvidence } from '../advice/parse.ts';
 import { adviceToDiff, toProposal } from '../advice/proposal.ts';
-import { resolveGrind, snapGrind, formatGrind, isSaneGrind } from '../domain/grind.ts';
+import { reachableGrind, dialMove, dialPrompt, resolveGrind, snapGrind, formatGrind, isSaneGrind } from '../domain/grind.ts';
 import type { Recipe } from '../domain/recipe.ts';
 
 const current: Recipe = {
@@ -320,4 +320,21 @@ test('values already inside the limits are left exactly as given', () => {
   const only = parsed.advice.profile.createdProfile!.steps[0]!;
   assert.equal(only.pressure, 8.5);
   assert.equal(only.temperature, 92.5);
+});
+
+test('whole-click targets follow the recorded dial, including offsets, both directions and half-click ties', () => {
+  const dial = {mode: 'clicks', clickSize: 0.5, finer: 'higher'} as const;
+  assert.equal(reachableGrind(12, 12.7, dial), 12.5);
+  assert.equal(reachableGrind(12.1, 11.85, dial), 11.6);
+  assert.equal(reachableGrind(12.1, 12.34, dial), 12.1);
+  assert.equal(reachableGrind(0.1, 0.02, {...dial, clickSize: 0.15}), 0.1);
+  assert.equal(dialMove(12, 12.5, dial), '1 click finer');
+  assert.equal(dialMove(12, 11, {...dial, finer: 'lower'}), '2 clicks finer');
+  assert.equal(dialMove(12, 11, dial), '2 clicks coarser');
+  assert.match(dialPrompt(dial), /One click = 0.5.*Higher numbers are finer/);
+});
+test('stepless recommendations retain the actual decimal move', () => {
+  const dial = {mode: 'stepless', clickSize: 1, finer: 'higher'} as const;
+  assert.equal(reachableGrind(0.14, 0.153, dial), 0.153);
+  assert.equal(dialMove(0.14, 0.153, dial), '0.013 finer');
 });

@@ -36,7 +36,7 @@ export interface ValueAdvice {
 export interface GrindAdvice {
   /** Absolute dial setting. Preferred when present and sane. */
   target: number | null;
-  /** Dial units, negative is finer. Fallback when there is no target. */
+  /** Signed dial units, target minus current. Fallback when there is no target. */
   delta: number | null;
   reason: string;
 }
@@ -93,7 +93,7 @@ export const ADVICE_SCHEMA_TEXT = `{
     {"from_s": <float, seconds from first drop>, "to_s": <float>, "label": "<max 40 chars, what happens in this window, e.g. flow ran away>"}
   ],
   "actions": {
-    "grind": {"delta": <float, dial units, negative=finer, 0 if none>, "target": <float absolute dial>, "reason": "<1 short line or empty>"},
+    "grind": {"delta": <float, dial units, signed target minus current, 0 if none>, "target": <float absolute dial>, "reason": "<1 short line or empty>"},
     "dose_g": {"value": <float or null>, "reason": "<1 short line or empty>"},
     "target_yield_g": {"value": <float or null>, "reason": "<1 short line or empty>"},
     "temperature_c": {"value": <float or null>, "reason": "<1 short line or empty>"}

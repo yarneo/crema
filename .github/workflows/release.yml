@@ -31,6 +31,9 @@ jobs:
       - name: Build classic tablet skin
         run: ./build.sh
 
+      - name: Package optional Mac advisor
+        run: zip -q dist/Crema-Mac-companion.zip DEPLOY.md server/.env.example server/pyproject.toml server/uv.lock server/com.crema.advisor.plist server/advisor/*.py
+
       # The release notes are the tag's own annotation, so what you write in
       # `git tag -a` is what people read on the release page. Without this the
       # action generates a bare commit list and the changelog never ships.
@@ -50,3 +53,4 @@ jobs:
           files: |
             dist/Crema.zip
             web/Crema-Decaid.zip
+            dist/Crema-Mac-companion.zip

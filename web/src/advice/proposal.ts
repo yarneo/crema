@@ -9,7 +9,7 @@
  * from a bad model response to a cleared recipe.
  */
 
-import { resolveGrind } from '../domain/grind.ts';
+import { resolveGrind, reachableGrind, dialMove, type GrinderDial } from '../domain/grind.ts';
 import { diffRecipe, type Recipe, type RecipeDiff, type RecipeField } from '../domain/recipe.ts';
 import type { Advice } from './schema.ts';
 
@@ -49,11 +49,11 @@ export function proposedProfileTitle(advice: Advice): string | null {
 }
 
 /** Convert advice into the recipe fields we are prepared to change. */
-export function toProposal(advice: Advice, current: Recipe): Proposal {
+export function toProposal(advice: Advice, current: Recipe, dial?: GrinderDial): Proposal {
   const proposed: Partial<Recipe> = {};
   const reasons: Partial<Record<RecipeField, string>> = {};
 
-  const grind = resolveGrind(current.grind, advice.actions.grind.target, advice.actions.grind.delta);
+  const grind = reachableGrind(current.grind, resolveGrind(current.grind, advice.actions.grind.target, advice.actions.grind.delta), dial);
   if (grind !== null) {
     proposed.grind = grind;
     reasons.grind = advice.actions.grind.reason;
@@ -87,7 +87,25 @@ export function toProposal(advice: Advice, current: Recipe): Proposal {
 }
 
 /** The advice card, end to end: what the model said, as a reviewable diff. */
-export function adviceToDiff(advice: Advice, current: Recipe): RecipeDiff {
-  const { proposed, reasons } = toProposal(advice, current);
-  return diffRecipe(current, proposed, reasons);
+export function adviceToDiff(advice: Advice, current: Recipe, dial?: GrinderDial, locks: import('./bag-locks.ts').BagLocks = {}): RecipeDiff {
+  const { proposed, reasons } = toProposal(advice, current, dial);
+  return diffRecipe(current, { ...proposed, ...locks }, reasons);
+}
+
+/** Keep the stored recommendation and its summary on the same physical setting as Apply. */
+export function fitAdviceToDial(advice: Advice, base: number | null, dial?: GrinderDial): Advice {
+  const action = advice.actions.grind;
+  const requested = resolveGrind(base, action.target, action.delta);
+  if (requested === null) return advice;
+  const target = reachableGrind(base, requested, dial);
+  const delta = base === null || target === null ? null : Number((target - base).toFixed(10));
+  const summary = target === null ? 'Keep the current grind.' : base === null ? 'Set grinder to ' + target :
+    target === base ? 'Keep grinder at ' + base : dialMove(base, target, dial) + ' · ' + base + ' → ' + target;
+  const updateSummary = target !== requested || (base !== target && (dial?.mode === 'clicks' || dial?.finer === 'higher'));
+  const otherSettings = [proposedProfileTitle(advice),
+    advice.actions.doseG.value == null ? '' : `Dose ${advice.actions.doseG.value} g`,
+    advice.actions.targetYieldG.value == null ? '' : `Yield ${advice.actions.targetYieldG.value} g`,
+    advice.actions.temperatureC.value == null ? '' : `${advice.actions.temperatureC.value} °C`];
+  return { ...advice, screenSummary: updateSummary ? [summary, ...otherSettings].filter(Boolean).join(' · ') : advice.screenSummary,
+    actions: { ...advice.actions, grind: { ...action, target, delta, reason: requested === target ? action.reason : '' } } };
 }

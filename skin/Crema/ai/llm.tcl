@@ -507,7 +507,7 @@ proc ::crema::llm::advice_schema {} {
   "diagnosis": "<the KEY reason in at most 2 short sentences, MAX 45 words - it shows in a small card, so be terse; no preamble>",
   "confidence": "low" | "medium" | "high",
   "actions": {
-    "grind": {"delta": <float, dial units, negative=finer, 0 if none>, "target": <float absolute dial>},
+    "grind": {"delta": <float, dial units, signed target minus current, 0 if none>, "target": <float absolute dial>},
     "dose_g": <float or null>, "target_yield_g": <float or null>, "temperature_c": <float or null>
   },
   "profile": {
@@ -549,7 +549,7 @@ proc ::crema::llm::build_starter_prompt {p} {
 	return "You are a world-class espresso barista and roaster on a Decent DE1. The barista has a NEW bag they have NOT pulled yet - there is NO shot data. Give them the best STARTING point to pull their FIRST shot: a profile, grind, dose, target yield (ratio) and temperature. This is a safe, forgiving starting point to dial in FROM, not a final answer.
 
 ## Grinder
-$gname. LOWER dial = finer = slower; HIGHER = coarser = faster. Current dial: $gset (this is just where the dial happens to sit - NOT a shot result, ignore it as evidence).
+$gname. [::crema::dial_prompt] [::crema::lock_prompt $bean] Current dial: $gset (this is just where the dial happens to sit - NOT a shot result, ignore it as evidence).
 ${range_line}Pick a grind on the FINER half of the usable espresso range, and ERR FINE: a too-fine first shot merely runs slow / chokes and is trivially fixed by coarsening a little, but a too-coarse shot gushes, tastes hollow and WASTES the shot. Light roasts especially want it finer. You have no shot data, so this is a deliberately safe, slightly-tight starting grind to dial OUT from, not a middle guess.
 
 ## Bean
@@ -626,9 +626,14 @@ proc ::crema::llm::flow_phases {p} {
 }
 
 proc ::crema::llm::build_prompt {p previous {rebuttal ""}} {
+	set p [::crema::store::evidence $p]
 	set bean    [dict get $p bean]
 	set grinder [dict get $p grinder]
 	set answers [dict get $p answers]
+	set goal_prompt ""
+	if {[dict exists $answers taste_goal] || [dict exists $p taste_goal]} {
+		set goal_prompt [::crema::store::taste_goal_prompt [::crema::store::shot_goal $p] [::crema::store::shot_goal_fit $p]]
+	}
 
 	set gname [ifdget $grinder model "grinder"]
 	set gset  [ifdget $grinder setting "?"]
@@ -728,7 +733,7 @@ Take it seriously - they know their palate, grinder and machine, and may have co
 	set prompt "You are a world-class espresso barista and roaster dialing in a shot on a Decent DE1. Reason carefully about the pressure and flow CURVES (plus the profile's target curves and the weight curve when present), the taste feedback, the bean, and the shot HISTORY together, then recommend the single best change for the next shot. Think like an expert who understands extraction - not a rule-follower.
 
 ## Grinder
-$gname. LOWER dial = finer = slower shot; HIGHER = coarser = faster. All grind advice is in these dial units. Current dial: $gset.
+$gname. [::crema::dial_prompt] [::crema::lock_prompt $bean] All grind advice is in these dial units. Current dial: $gset.
 ${range_line}Espresso is EXTREMELY grind-sensitive: make the SMALLEST move the curves+taste justify and CONVERGE (each correction smaller than the last) - never swing between fine and coarse extremes. Judge magnitude from FLOW and TIME, not taste alone; a shot that already pulled in a normal ~25-32s rarely needs a grind change - reach for temperature or ratio instead.
 
 ## Bean
@@ -743,6 +748,8 @@ If pressure_target_bar / flow_target_mls are present, they are what the PROFILE 
 
 ## Taste (ground truth - weight heavily)
 Taste: [ifdget $answers taste_balance {}] | Body: [ifdget $answers body {}] | Flow looked: [ifdget $answers flow_look {}] | Finish: [ifdget $answers aftertaste {}] | Enjoyment: [ifdget $answers enjoyment {}]/5
+[comparison_feedback $answers]
+$goal_prompt
 What tastes tell you about EXTRACTION (read these as evidence, do NOT map a taste straight to a lever): sour/salty -> under-extracted; bitter/harsh -> over-extracted or a pressure spike; short finish -> under-developed; dry/astringent -> over-extraction or channeling; uneven/spritzy/gushing flow -> channeling. The SAME taste calls for different fixes depending on the flow and time: an under-extracted shot that ran FAST wants finer or hotter, but one that already ran SLOW wants a longer ratio, a gentler/bloom profile, or better prep - grinding finer would only choke it further. Decide the fix from taste + curves + time together, never from taste alone.
 
 ## Recent shots with this bean (oldest first)
@@ -767,7 +774,7 @@ Before you commit, SANITY-CHECK your own diagnosis - this is how an expert avoid
 - When the root cause is genuinely ambiguous (as it often is), say so plainly in the diagnosis, give your single best bet, prefer the LOWEST-RISK change, and set confidence to low. Do not invent certainty you don't have - an honest 'try this, and here's what to watch' beats a confident wrong answer.
 - IF THE SHOT IS ALREADY GOOD - the barista rates it 4-5/5 AND the taste words are positive (balanced / good / clean / sweet) - the expert move is to LOCK IT IN, not tinker. Set profile action 'keep', grind delta 0 and target = current, dose/yield/temp null, and make the summary 'Dialed in - keep everything and pull it the same way' (optionally ONE small refinement explicitly framed as an experiment they can skip). NEVER switch the profile or make a real grind/ratio/temp move on a shot they are happy with - changing a dialed-in shot is how you lose it. A 5/5 does not need a change to be actionable.
 
-ALWAYS BE ACTIONABLE. Your recommendation must be a concrete change the barista can make RIGHT NOW with the beans and gear they already have - a grind, dose, ratio, temperature, profile or prep change. You may note a limitation (old beans, a flaky scale) in one clause of the diagnosis as context, but never let replacing the beans or buying new equipment BE the advice, and never throw up your hands. There is always a lever that makes the next shot better than this one - find it and recommend it. The ONE exception: a shot the barista already rates 4-5/5 and likes - then 'keep everything and repeat it' IS the correct, actionable answer, so do NOT invent a change just to have one.
+ALWAYS BE ACTIONABLE. Your recommendation must be a concrete change the barista can make RIGHT NOW with the beans and gear they already have - a grind, dose, ratio, temperature, profile or prep change. You may note a limitation (old beans, a flaky scale) in one clause of the diagnosis as context, but never let replacing the beans or buying new equipment BE the advice, and never throw up your hands. There is always a lever that makes the next shot better than this one - find it and recommend it. When the taste goal is met with no other issue, or the barista rates the shot 4-5/5 and likes it - then 'keep everything and repeat it' IS the correct, actionable answer, so do NOT invent a change just to have one.
 
 These are habits of thought, not a decision table - reason from THIS shot's evidence to whatever answer it supports. Combine changes (e.g. grind + profile) only when truly warranted. Any profile you create must obey the DE1: pressure 0-10 bar, flow 0-8 mL/s, temp 80-98C, 2-6 steps. How DE1 steps really run: a \"smooth\" step ramps from the pressure or flow ACTUALLY present when it starts, reaching its target only at the very end of the step; a \"fast\" step drives straight to its target. Measured pressure lags a rising target by about 1 bar. So a peak the shot must actually hit (e.g. 7-9 bar) needs a \"fast\" hold step at that value for at least 4s; a smooth decline placed after that hold then really starts from the peak. A smooth ramp followed directly by a smooth step to a lower target never reaches the ramp's peak.
 
@@ -872,6 +879,7 @@ proc ::crema::llm::history_lines {previous} {
 				if {$ch} { append line " preinf=${pf}s@${qa}bar(choked)" } else { append line " preinf~${pf}s@${qa}bar pour~${pa}${un}" }
 			}
 		}
+		append line " [comparison_feedback $a]"
 		append line " taste=[ifdget $a taste_balance {}] body=[ifdget $a body {}] flow=[ifdget $a flow_look {}] enjoyment=[ifdget $a enjoyment {}]/5"
 		catch {
 			set s [ifdget $adv screen_summary ""]
@@ -880,4 +888,15 @@ proc ::crema::llm::history_lines {previous} {
 		lappend lines $line
 	}
 	return [join $lines "\n"]
+}
+
+proc ::crema::llm::comparison_feedback {answers} {
+	if {[dict exists $answers comparison_goal] && [dict exists $answers comparison_observation] && [dict exists $answers comparison_changes]} {
+		if {[dict exists $answers comparison_fit]} {
+			return "For the goal \"[dict get $answers comparison_goal]\", the barista rated this cup \"[dict get $answers comparison_observation]\" for their taste. Recorded changes: [dict get $answers comparison_changes]."
+		}
+		return "For the goal \"[dict get $answers comparison_goal]\", the barista reported \"[dict get $answers comparison_observation]\" compared with the previous shot from this bag. Recorded changes: [dict get $answers comparison_changes]. Use this observation to explain the next recommendation, even when the overall score is high. Judge multiple changes together."
+	}
+	if {![dict exists $answers comparison_outcome] || ![dict exists $answers comparison_changes]} { return "" }
+	return "The barista rated this cup [dict get $answers comparison_outcome] versus the previous cup with these recorded changes: [dict get $answers comparison_changes]. Use this direct verdict over score-based inferences. Judge the changes together."
 }

@@ -741,7 +741,7 @@ body { min-height: 100vh; background: var(--bg); }
 .rebuttal-chips { display: flex; flex-wrap: wrap; gap: 7px; }
 .rebuttal-chips .chip { min-height: 40px; padding: 8px 13px; font-size: 14px; }
 .pending-grind { display: flex; align-items: center; gap: 12px; margin: -5px 0 12px 238px; }
-.pending-grind strong { min-width: 72px; text-align: center; color: var(--accent); font-size: 21px; font-variant-numeric: tabular-nums; }
+
 
 .settings-screen { max-width: 1160px; }
 .setup-intro { margin-bottom: 44px; }
@@ -1315,3 +1315,65 @@ svg[data-scrub] { touch-action: none; }
    submit, because these settings have no submit — they save as you leave
    each field, so there is no later moment to be told. */
 .needed { color: var(--bad); font-weight: 600; }
+
+.rating-questions { overflow-y: auto; min-height: 0; }
+.taste-screen .rating-questions:has(.shot-comparison, .bag-goal) .qrow { padding-block: 6px; }
+@media (max-width: 800px) { .pending-grind { margin-left: 0; } }
+.shot-comparison, .bag-goal { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 13px 0; margin-bottom: 16px; }
+.shot-comparison summary { cursor: pointer; color: var(--muted); }
+.shot-comparison details[open] summary { margin-bottom: 10px; }
+.shot-comparison h3, .bag-goal h3 { margin: 0; font-size: 22px; }
+.shot-comparison p, .bag-goal p { margin: 5px 0 12px; line-height: 1.45; }
+.shot-comparison p span, .bag-goal p { color: var(--muted); }
+.comparison-choices { display: flex; flex-wrap: wrap; gap: 9px; }
+.taste-screen .comparison-choices .chip { min-height: 42px; font-size: 16px; }
+.pending-grind input { width: 80px; padding: 5px; text-align: center; color: var(--accent); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+
+.replay-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.replay-result { padding: 10px 13px; border-left: 3px solid var(--accent); line-height: 1.45; }
+.replay-result strong { display: block; margin: 2px 0; color: var(--accent); font-size: 21px; }
+
+.bag-best { margin: 14px 0; padding: 12px 16px; border-left: 3px solid var(--accent); background: var(--panel); }
+.bag-best h3 { margin: 0 0 5px; font-size: 18px; }
+.bag-best strong { color: var(--accent); font-size: 22px; }
+.bag-best p { margin: 5px 0 10px; }
+
+.best-toggle { display: block; margin: 8px 0; }
+.best-toggle[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.best-overlay .previous-line { stroke-dasharray: 7 5; stroke-width: 2; opacity: .8; }
+.best-overlay .previous-key i { border-top-style: dashed; }
+.best-differences { padding: 12px 0; border-top: 1px solid var(--line); }
+.best-differences h3 { margin: 0 0 8px; font-size: 19px; }
+.best-differences dl, .best-differences dd { margin: 0; }
+.best-differences dl > div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; }
+.best-differences dt { color: var(--muted); }
+.best-differences dd { text-align: end; font-variant-numeric: tabular-nums; }
+
+.recap-link { margin-top: 14px; }
+.recap-card { max-width: 1050px; }
+.recap-card header, .recap-card footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.recap-card header h2 { margin-top: 6px; }
+.recap-columns { display: grid; grid-template-columns: 1fr 1.2fr; gap: 32px; padding: 12px 0 24px; }
+.recap-columns h3 { font-size: 17px; }
+.recap-columns p { margin: 8px 0; }
+.recap-verdict, .recap-score, .recap-card footer strong { color: var(--accent); }
+.recap-verdict { font-size: 22px; font-weight: 650; }
+.recap-diff { padding: 9px 0; border-bottom: 1px solid var(--line); }
+.recap-card footer { padding-top: 16px; border-top: 1px solid var(--line); }
+@media (max-width: 650px) { .recap-columns { grid-template-columns: 1fr; gap: 8px; } }
+.previous-bag h3 { margin-top: 6px; }
+.previous-bag .actions { justify-content: flex-start; margin-top: 12px; flex-wrap: wrap; }
+.previous-bag .fresh-hint { color: var(--muted); font-size: 14px; margin-bottom: 0; }
+
+.setup-fields [data-click-field][hidden] { display: none; }
+
+.fixed-settings { margin: 16px 0; padding: 14px 16px; background: var(--panel); border-left: 3px solid var(--accent); }
+.fixed-settings h3 { margin: 0; font-size: 18px; }
+.fixed-settings p { margin: 4px 0 10px; }
+
+.daily-recipe { margin: 12px 0; padding: 14px 16px; border-left: 3px solid var(--accent); background: var(--panel); }
+.daily-recipe h3 { margin: 0 0 4px; font-size: 16px; }
+.daily-recipe strong { color: var(--accent); font-size: 22px; }
+.daily-recipe p { margin: 4px 0 10px; }
+.daily-recipe.compact { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; }
+.daily-recipe.compact p { margin-bottom: 0; }

@@ -11,10 +11,12 @@
  * writing.
  */
 
-import { formatGrind } from '../domain/grind.ts';
+import { lockPrompt, type BagLocks } from './bag-locks.ts';
+import { formatGrind, dialPrompt, type GrinderDial } from '../domain/grind.ts';
+import { comparisonQuestion } from '../domain/shot-comparison.ts';
 import type { Recipe } from '../domain/recipe.ts';
 import type { Rating } from '../domain/rating.ts';
-import { describeRating } from '../domain/rating.ts';
+import { describeRating, isTasteGoal, tasteGoals, type TasteGoal } from '../domain/rating.ts';
 import type { TrailNode } from '../domain/trail.ts';
 import { attemptLogSection } from './attempts.ts';
 import { brewRatio, buildCurvePayload, shotDuration, type ShotCurves } from './curves.ts';
@@ -30,22 +32,28 @@ export interface BeanContext {
 }
 
 export interface GrinderContext {
+  dial?: GrinderDial;
   name: string | null;
   /** e.g. "0.1-0.5". Used to size a move, never to clamp one. */
   range: string | null;
 }
 
+
 export interface AdviceRequest {
+  locks?: BagLocks;
   bean: BeanContext;
   grinder: GrinderContext;
   /** The recipe the shot was actually pulled with. */
   recipe: Recipe;
   curves: ShotCurves;
   rating: Rating;
+  tasteGoal?: TasteGoal;
+  goalFit?: import('../domain/shot-comparison.ts').GoalFit;
   /** Actual liquid out, which may differ from the target. */
   finalYieldG: number | null;
   /** This bean's history, for the attempt log. */
   trail: readonly TrailNode[];
+  feedbackHistory?: string[];
   /** Set when the barista pushed back on advice we just gave. */
   rebuttal?: string;
   priorSummary?: string;
@@ -53,6 +61,7 @@ export interface AdviceRequest {
 }
 
 export interface StarterRequest {
+  locks?: BagLocks;
   bean: BeanContext;
   grinder: GrinderContext;
   recipe: Recipe;
@@ -83,7 +92,7 @@ function grinderLine(grinder: GrinderContext): string {
   const range = grinder.range?.trim()
     ? ` Its usable espresso range is roughly ${grinder.range.trim()}, so size your move to that window.`
     : '';
-  return `Grinder: ${name}. Express any grind change in ITS dial units.${range}`;
+  return `Grinder: ${name}. Express any grind change in ITS dial units.${range} ${dialPrompt(grinder.dial)}`;
 }
 
 /**
@@ -107,7 +116,7 @@ function starterGrinderLine(grinder: GrinderContext): string {
     ? ` The user typed its range as roughly ${range}. That is their own estimate; if what you find for this grinder disagrees, use what you find.`
     : '';
 
-  return `${who}${window} Give the grind as an absolute setting in its dial units.`;
+  return `${who}${window} Give the grind as an absolute setting in its dial units. ${dialPrompt(grinder.dial)}`;
 }
 
 function recipeLine(recipe: Recipe, finalYieldG: number | null, durationS: number | null): string {
@@ -167,17 +176,23 @@ export function buildPrompt(request: AdviceRequest, now = Date.now()): string {
     grinderLine(request.grinder),
     recipeLine(request.recipe, request.finalYieldG, durationS),
     tasted ? `Tasted: ${tasted}.` : 'Tasted: not rated.',
+    isTasteGoal(request.tasteGoal)
+      ? `Taste goal for this bag: ${tasteGoals[request.tasteGoal]}. Aim for the barista’s preferred level. Their latest explicit taste feedback takes precedence over the original direction.${request.goalFit ? ' Latest preference feedback: ' + comparisonQuestion(request.tasteGoal).choices[request.goalFit] + '.' : ''}${request.goalFit === 'right' ? ' The goal is met. Recommend repeating the recipe unless the barista reports another issue. Preserve this taste level.' : ''}` : '',
     '',
     `Shot curves (downsampled, seconds from first drop):\n${JSON.stringify(buildCurvePayload(request.curves))}`,
     phases ? `\n${describeFlowPhases(phases)}` : '',
     '',
     attemptLogSection(request.trail),
+    ...(request.feedbackHistory ?? []),
+    request.rating.comparison || request.feedbackHistory?.length
+      ? 'Use the barista’s direct comparison over an inference from scores. Explain how the reported change in taste guides the next recommendation, even when the overall score is high. When multiple settings changed, judge the cup as a whole.' : '',
     '',
     rebuttalSection(request),
     '',
     '## RULES',
     ADVICE_RULES,
     '',
+    lockPrompt(request.locks),
     '## SCHEMA',
     ADVICE_SCHEMA_TEXT
   ];
@@ -210,7 +225,7 @@ export function buildStarterPrompt(request: StarterRequest, now = Date.now()): s
     `Installed profile titles (switch_to must match one exactly): ${JSON.stringify(request.profileTitles)}.`,
     '',
     'Use roast level and freshness as the strongest evidence. Light roasts usually want more heat, a longer ratio, and gentle preinfusion; dark roasts usually want less heat and a shorter ratio.',
-    'For the grind, give an absolute setting on this grinder\u2019s own scale, reasoned from the grinder itself: what you know of that model\u2019s dial, where espresso normally falls on it, and the stated range. Espresso usually sits in the finer part of a grinder\u2019s overall travel, well below the midpoint of a range that also covers filter.',
+    'For the grind, give an absolute setting on this grinder\u2019s own scale, reasoned from the grinder itself: what you know of that model\u2019s dial, where espresso normally falls on it, and the stated range. Espresso usually sits in the finer part of a grinder\u2019s overall travel, on the configured finer side of a range that also covers filter.',
     'Choose a forgiving, slightly-fine setting rather than a gushing one.',
     // The Tcl wording: switching is preferred, but creating is a real
     // alternative rather than a last resort, and the roast picks the shape.
@@ -220,6 +235,7 @@ export function buildStarterPrompt(request: StarterRequest, now = Date.now()): s
     'Every reason is read by a barista standing at the machine as the justification for a number. State what the setting is based on — the grinder, the roast, the age of the bag. Do not write about your own uncertainty there; that is what the confidence field is for.',
     'Respond with ONLY one valid JSON object, no prose or markdown.',
     '',
+    lockPrompt(request.locks),
     '## SCHEMA',
     ADVICE_SCHEMA_TEXT
   ].join('\n').replace(/\n{3,}/g, '\n\n').trim();

@@ -14,6 +14,9 @@ foreach {__k __v} {
 	theme_variant "dark"
 	grinder_name ""
 	grinder_range ""
+	grinder_mode stepless
+	grinder_click 1
+	grinder_finer lower
 	theme_status ""
 	ai_mode "standalone"
 	ai_provider "anthropic"
@@ -44,6 +47,144 @@ proc ::crema::snap_grind {v} {
 	set v [format %.2f $v]
 	regsub {(\.\d)0$} $v {\1} v
 	return $v
+}
+
+proc ::crema::dial_step {} {
+	if {$::crema_settings(grinder_mode) ne "clicks"} { return 0.05 }
+	set size $::crema_settings(grinder_click)
+	if {![string is double -strict $size] || !($size >= 0.0001 && $size <= 100)} { return 1 }
+	return $size
+}
+
+proc ::crema::dial_number {v} { return [string trimright [string trimright [format %.10f $v] 0] .] }
+
+proc ::crema::dial_direction {delta} {
+	return [expr {($delta > 0) == ($::crema_settings(grinder_finer) eq "higher") ? "finer" : "coarser"}]
+}
+
+proc ::crema::dial_move {base target} {
+	set delta [expr {$target - $base}]
+	if {$delta == 0} { return "[::crema::tr {Keep grinder at}] $base" }
+	set qty [dial_number [expr {abs($delta)}]]
+	if {$::crema_settings(grinder_mode) eq "clicks"} {
+		set clicks [expr {round(abs($delta)/double([dial_step]))}]
+		set qty "$clicks [::crema::tr [expr {$clicks == 1 ? "click" : "clicks"}]]"
+	}
+	return "$qty [::crema::tr [dial_direction $delta]]"
+}
+
+proc ::crema::dial_prompt {} {
+	set direction [expr {$::crema_settings(grinder_finer) eq "higher" ? "Higher" : "Lower"}]
+	set text "$direction numbers are finer. Delta is signed dial units (target minus current). Keep dial numbers in the grind action and diagnosis focused on taste and flow."
+	if {$::crema_settings(grinder_mode) eq "clicks"} {
+		return "One click = [dial_step] dial units. Use only whole clicks from the recorded setting. If a full click would overshoot, keep the dial and consider a yield change. $text"
+	}
+	return "Stepless dial. $text"
+}
+
+proc ::crema::fit_grind {adv base} {
+	if {![dict exists $adv actions grind]} { return $adv }
+	set action [dict get $adv actions grind]
+	set target [::crema::llm::ifdget $action target ""]
+	set delta [::crema::llm::ifdget $action delta ""]
+	set have_base [expr {[string is double -strict $base] && $base > 0 && $base <= 100}]
+	if {$target eq "" && $have_base && [string is double -strict $delta] && $delta != 0} {set target [expr {$base + $delta}]}
+	if {![string is double -strict $target] || !($target > 0 && $target <= 100)} {return $adv}
+	if {$::crema_settings(grinder_mode) eq "clicks"} {
+		set origin [expr {$have_base ? $base : 0}]
+		set offset [expr {$target - $origin}]
+		set step [dial_step]
+		set n [expr {round(abs($offset)/double($step) + 1e-10)}]
+		set target [dial_number [expr {$origin + ($offset < 0 ? -1 : 1)*$n*$step}]]
+		if {$target <= 0 || $target > 100} {set target [expr {$have_base ? $base : ""}]}
+		if {$target eq ""} { dict set adv actions grind target ""; dict set adv actions grind delta 0; return $adv }
+	}
+	dict set adv actions grind target $target
+	if {$have_base} {
+		dict set adv actions grind delta [dial_number [expr {$target-$base}]]
+		if {($::crema_settings(grinder_mode) eq "clicks" || $::crema_settings(grinder_finer) eq "higher") && ($target != $base || ([dict exists $action target] && [string is double -strict [dict get $action target]] && [dict get $action target] != $target) || ([string is double -strict $delta] && $delta != 0))} {
+			set line [dial_move $base $target]
+			if {$target != $base} {append line " · $base → $target"}
+			foreach {k label unit} {dose_g Dose g target_yield_g Yield g temperature_c Temp °C} {
+				if {[dict exists $adv actions $k] && [string is double -strict [dict get $adv actions $k]]} {
+					append line " · [::crema::tr $label] [dict get $adv actions $k] $unit"
+				}
+			}
+			if {[dict exists $adv profile action] && [dict get $adv profile action] in {create switch}} {
+				set label [::crema::llm::ifdget [dict get $adv profile] switch_to ""]
+				if {[dict exists $adv profile created_profile title]} {set label [dict get $adv profile created_profile title]}
+				if {$label ne ""} {append line " · [::crema::tr Profile] $label"}
+			}
+			dict set adv screen_summary $line
+		}
+	}
+	return $adv
+}
+
+# New bags have a durable ID. Older shot records use their original coffee and roast date.
+proc ::crema::lock_key {bean} {
+	if {[dict exists $bean bag_id] && [dict get $bean bag_id] ne ""} {return [list bag [dict get $bean bag_id]]}
+	set key [list legacy]
+	foreach k {name roaster roast_date} {lappend key [string trim [::crema::llm::ifdget $bean $k ""]]}
+	return $key
+}
+
+proc ::crema::bag_locks {bean} {
+	set key [lock_key $bean]
+	if {[info exists ::crema_settings(bag_locks)] && [dict exists $::crema_settings(bag_locks) $key]} {
+		return [dict get $::crema_settings(bag_locks) $key]
+	}
+	return {}
+}
+
+proc ::crema::fixed_settings {locks} {
+	set parts {}
+	foreach {field label unit} {dose_g Dose { g} grind Grind {}} {
+		if {[dict exists $locks $field]} {lappend parts "[tr $label] [dict get $locks $field]$unit"}
+	}
+	return [join $parts " · "]
+}
+
+proc ::crema::lock_prompt {bean} {
+	set locks [bag_locks $bean]
+	if {![dict size $locks]} {return ""}
+	set values {}
+	foreach {field label unit} {dose_g dose { g} grind grind {}} {
+		if {[dict exists $locks $field]} {lappend values "$label [dict get $locks $field]$unit"}
+	}
+	return "Fixed for this bag: [join $values {, }]. Keep these exact settings in all actions and explanations, including on a profile change. Adjust other settings when useful."
+}
+
+proc ::crema::fit_bag_advice {adv base bean} {
+	set adv [fit_grind $adv $base]
+	set locks [bag_locks $bean]
+	set conflict 0
+	foreach {field path} {dose_g {actions dose_g} grind {actions grind target}} {
+		if {![dict exists $locks $field]} {continue}
+		set fixed [dict get $locks $field]
+		if {[dict exists $adv {*}$path]} {
+			set wanted [dict get $adv {*}$path]
+			if {[string is double -strict $wanted] && $wanted != $fixed} {set conflict 1}
+		}
+		dict set adv {*}$path $fixed
+		if {$field eq "grind"} {
+			set delta 0
+			if {[string is double -strict $base]} {set delta [dial_number [expr {$fixed - $base}]]}
+			dict set adv actions grind delta $delta
+		}
+	}
+	if {$conflict} {
+		set summary "[tr {Fixed for this bag}] · [fixed_settings $locks]"
+		foreach {field label unit path} {dose_g Dose { g} {actions dose_g} grind Grind {} {actions grind target}
+			yield Yield { g} {actions target_yield_g} temperature Temp { °C} {actions temperature_c}} {
+			if {![dict exists $locks $field] && [dict exists $adv {*}$path] && [string is double -strict [dict get $adv {*}$path]]} {
+				append summary " · [tr $label] [dict get $adv {*}$path]$unit"
+			}
+		}
+		dict set adv screen_summary $summary
+		dict set adv diagnosis [tr {The fixed settings are kept for this bag.}]
+	}
+	return $adv
 }
 
 # Store crema settings at the WRITABLE homedir root - the same place the core
@@ -100,7 +241,7 @@ namespace eval ::crema::advisor {
 	# or later (device bug #4).
 	variable pending_shot ""    ;# server mode: the ::shot::create JSON, or ""
 	variable pending_desc ""    ;# short label for the "rate later" prompt
-	variable pending_record ""  ;# standalone mode: the Crema store record dict
+	variable pending_record ""  ;# frozen settings and curves for this cup
 
 	proc mark_seen {} {
 		variable advice_seen
@@ -110,20 +251,16 @@ namespace eval ::crema::advisor {
 	proc standalone {} { return [expr {$::crema_settings(ai_mode) eq "standalone"}] }
 
 	# called by the shot-finish hook: freeze this shot's data
-	proc capture_shot {} {
+	proc capture_shot {{setup {}}} {
 		variable pending_shot
 		variable pending_desc
 		variable pending_record
-		if {[standalone]} {
-			# don't lose a still-unrated "Rate later" shot when a new shot is
-			# pulled: persist it to the store first (as an unrated record, same id,
-			# so a later rating just overwrites it) instead of clobbering it.
-			if {$pending_record ne ""} { catch { ::crema::store::save $pending_record } }
-			if {[catch { set pending_record [::crema::store::capture] } err]} {
-				msg -ERROR "crema: capture_shot (store) failed: $err"
-				set pending_record ""
-			}
-		} else {
+		if {$pending_record ne ""} { catch { ::crema::store::save $pending_record } }
+		if {[catch { set pending_record [::crema::store::capture $setup] } err]} {
+			msg -ERROR "crema: capture_shot (store) failed: $err"
+			set pending_record ""
+		}
+		if {![standalone]} {
 			if {[catch { set pending_shot [::shot::create] } err]} {
 				msg -ERROR "crema: capture_shot failed: $err"
 				set pending_shot ""
@@ -184,8 +321,9 @@ namespace eval ::crema::advisor {
 		foreach {k v} $answers_list { dict set ans $k $v }
 		dict set rec answers $ans
 		dict set rec advice null
-		catch { ::crema::store::save $rec }
+		if {![::crema::store::save $rec]} { return 0 }
 		clear_pending
+		return 1
 	}
 
 	# advice display state, read by the crema_advice page
@@ -195,6 +333,63 @@ namespace eval ::crema::advisor {
 
 	proc json_escape {s} {
 		return [string map [list "\\" "\\\\" "\"" "\\\"" "\n" "\\n" "\r" "" "\t" "\\t"] $s]
+	}
+
+	proc log_daily {answers} {
+		variable pending_record
+		if {![dict exists $pending_record id]} {error [::crema::tr {Could not save. Try again.}]}
+		set rec $pending_record
+		dict set answers daily_log 1
+		dict set rec answers $answers
+		dict set rec advice null
+		if {![::crema::store::save $rec]} {error [::crema::tr {Could not save. Try again.}]}
+		if {![standalone]} {
+			set id [dict get $rec id]
+			set folder [file join [homedir] crema_daily_outbox]
+			file mkdir $folder
+			set path [file join $folder "$id.request"]
+			if {![file exists $path]} {
+				if {![dict exists $pending_record archive_key]} {
+					dict set pending_record archive_key "$id-[clock microseconds]-[expr {int(rand()*1000000)}]"
+				}
+				dict set answers crema_archive_key [dict get $pending_record archive_key]
+				set upload [list $::crema_settings(server_url) [build_payload $answers]]
+				set f [open "$path.tmp" w]
+				try {
+					fconfigure $f -encoding utf-8
+					puts $f $upload
+				} finally {close $f}
+				file rename -force "$path.tmp" $path
+			}
+			after 0 ::crema::advisor::flush_daily
+		}
+	}
+
+	variable daily_upload ""
+	variable daily_timer ""
+	proc flush_daily {} {
+		variable daily_upload; variable daily_timer
+		after cancel $daily_timer
+		set daily_timer ""
+		if {$daily_upload ne "" || [standalone]} return
+		foreach path [glob -nocomplain -directory [file join [homedir] crema_daily_outbox] *.request] {
+			if {[catch {lassign [read_saved_dict $path] url body}] || $url ne $::crema_settings(server_url)} continue
+			set daily_upload $path
+			if {[catch {::http::geturl "$url/shot/history" -type application/json -timeout 8000 \
+				-query [encoding convertto utf-8 $body] -command [list [namespace current]::daily_sent $path]}]} {
+				set daily_upload ""
+				set daily_timer [after 60000 [namespace current]::flush_daily]
+			}
+			return
+		}
+	}
+	proc daily_sent {path tok} {
+		variable daily_upload ""; variable daily_timer
+		set ok 0
+		catch {set ok [expr {[::http::ncode $tok] == 200 && [dict exists [::json::json2dict [::http::data $tok]] shot_id]}]}
+		catch {::http::cleanup $tok}
+		if {$ok} {file delete $path}
+		set daily_timer [after [expr {$ok ? 0 : 60000}] [namespace current]::flush_daily]
 	}
 
 	# Build {"shot": <v2 shot json>, "answers": {...}} for the server.
@@ -207,12 +402,52 @@ namespace eval ::crema::advisor {
 		} else {
 			set shot_json [::shot::create]
 		}
+		variable pending_record
+		if {[dict exists $pending_record brewed_profile]} {
+			# The server already persists string-valued answers. Keep the exact
+			# native setup with the shot, including post-shot grinder corrections.
+			set setup {}
+			foreach key {brewed_profile bean dose_g grinder} {
+				dict set setup $key [dict get $pending_record $key]
+			}
+			if {[dict exists $pending_record brewed_steps]} { dict set setup brewed_steps [dict get $pending_record brewed_steps] }
+			lappend answers_list crema_brew_setup $setup
+		}
+		if {[dict exists $pending_record id]} {dict set answers_list crema_local_id [dict get $pending_record id]}
+		if {[dict exists $pending_record bean bag_id]} { dict set answers_list crema_bag_id [dict get $pending_record bean bag_id] }
+		# Existing Mac companions pass free_note straight through to the model.
+		if {[dict exists $answers_list taste_goal]} {
+			set fit [::crema::store::shot_goal_fit [dict replace $pending_record answers $answers_list]]
+			set goal_text [::crema::store::taste_goal_prompt [dict get $answers_list taste_goal] $fit]
+			if {$goal_text ne ""} {
+				set note ""
+				if {[dict exists $answers_list free_note]} { set note [dict get $answers_list free_note] }
+				append note "\n$goal_text"
+				if {[dict exists $answers_list comparison_observation]} {
+					append note "\n[::crema::llm::comparison_feedback $answers_list]"
+				}
+				# A prior Save only lives on the tablet. Include its observation
+				# when the next request is handled by a Mac companion.
+				foreach prior [previous_for $pending_record] {
+					if {[dict exists $prior answers comparison_observation]} {
+						append note "\nEarlier shot from this bag ([dict get $prior created_at]): [::crema::llm::comparison_feedback [dict get $prior answers]]"
+						break
+					}
+				}
+				dict set answers_list free_note [string trim $note]
+			}
+		}
+		dict set answers_list crema_grinder_dial [::crema::dial_prompt]
+		dict append answers_list free_note "\n[::crema::dial_prompt]"
+		set bean [::crema::llm::ifdget $pending_record bean [current_bag]]
+		set constraint [::crema::lock_prompt $bean]
+		if {$constraint ne ""} {dict append answers_list free_note "\n$constraint"}
 		set pairs {}
 		foreach {k v} $answers_list {
 			if {[string is double -strict $v]} {
 				lappend pairs "\"[json_escape $k]\": $v"
 			} else {
-				lappend pairs "\"[json_escape $k]\": \"[json_escape $v]\""
+				lappend pairs "[::crema::llm::jstr $k]: [::crema::llm::jstr $v]"
 			}
 		}
 		return "\{\"shot\": $shot_json, \"answers\": \{[join $pairs ", "]\}\}"
@@ -268,8 +503,14 @@ namespace eval ::crema::advisor {
 		set status "waiting"
 		::crema::advisor::update_advice_page
 		if {[standalone]} {
-			ensure_server_reachable [list ::crema::advisor::send_shot_standalone $answers_list]
+			variable pending_record
+			ensure_server_reachable [list ::crema::advisor::send_shot_standalone $answers_list $pending_record]
 		} else {
+			variable pending_record
+			if {$pending_record ne ""} {
+				dict set pending_record answers $answers_list
+				::crema::store::save $pending_record
+			}
 			send_shot_server $answers_list
 		}
 	}
@@ -301,20 +542,12 @@ namespace eval ::crema::advisor {
 		return ""
 	}
 
-	proc send_shot_standalone {answers_list} {
+	proc send_shot_standalone {answers_list rec} {
 		variable status
-		variable pending_record
 		variable pending_answers
 		variable last_request_starter
 		set last_request_starter 0
-		if {![::crema::llm::configured]} {
-			set status "error"
-			set ::crema::advisor::advice(error) "No API key set. Settings > AI setup."
-			::crema::advisor::update_advice_page
-			return
-		}
 		# assemble the payload/record from the frozen shot + answers
-		set rec $pending_record
 		if {$rec eq ""} { set rec [::crema::store::capture] }
 		# The curves were frozen at flow-end, but the FINAL WEIGHT only settles a
 		# few seconds later (after_flow_complete -> ::de1(final_espresso_weight) ->
@@ -332,21 +565,22 @@ namespace eval ::crema::advisor {
 		foreach {k v} $answers_list { dict set ans $k $v }
 		dict set rec answers $ans
 		set pending_answers $rec
+		::crema::store::save $rec
+		if {![::crema::llm::configured]} {
+			set status "error"
+			set ::crema::advisor::advice(error) "No API key set. Settings > AI setup."
+			::crema::advisor::update_advice_page
+			return
+		}
 		::crema::llm::get_advice_async $rec [previous_for $rec] \
 			[list ::crema::advisor::standalone_done $rec]
 	}
 
 	# recent shots for the same bean, minus this shot's own record
 	proc previous_for {rec} {
-		set bean ""; catch { set bean [dict get $rec bean name] }
-		set myid ""; catch { set myid [dict get $rec id] }
-		set out {}
-		foreach p [::crema::store::recent 8 $bean] {
-			set pid ""; catch { set pid [dict get $p id] }
-			if {$pid ne "" && $pid eq $myid} continue
-			lappend out $p
-		}
-		return $out
+		if {![dict exists $rec bean name] || [dict get $rec bean name] eq ""} { return {} }
+		set before ""; catch { set before [dict get $rec id] }
+		return [::crema::store::recent 8 [dict get $rec bean name] $before [dict get $rec bean] {} 1]
 	}
 
 	# run (or re-run) advice for a shot already in the local store - e.g. one
@@ -359,6 +593,7 @@ namespace eval ::crema::advisor {
 			return
 		}
 		set rec [::crema::store::get $id]
+		if {[::crema::store::skipped $rec]} {after 0 [list {*}$cb error [::crema::tr {Skipped for dial-in}]]; return}
 		if {![dict size $rec]} {
 			after 0 [list {*}$cb error "Shot not found."]
 			return
@@ -370,6 +605,10 @@ namespace eval ::crema::advisor {
 	}
 	proc advise_stored_done {rec cb outcome payload} {
 		if {$outcome ne "ok"} { after 0 [list {*}$cb error $payload]; return }
+		set latest [::crema::store::get [dict get $rec id]]
+		if {![dict size $latest] || [::crema::store::skipped $latest]} {after 0 [list {*}$cb error [::crema::tr {Skipped for dial-in}]]; return}
+		set rec $latest
+		set payload [::crema::fit_bag_advice $payload [::crema::llm::ifdget $rec grinder_setting ""] [dict get $rec bean]]
 		dict set rec advice $payload
 		catch { ::crema::store::save $rec }
 		after 0 [list {*}$cb ok $payload]
@@ -383,6 +622,7 @@ namespace eval ::crema::advisor {
 			return
 		}
 		set rec [::crema::store::get $id]
+		if {[::crema::store::skipped $rec]} {after 0 [list {*}$cb error [::crema::tr {Skipped for dial-in}]]; return}
 		if {![dict size $rec]} {
 			after 0 [list {*}$cb error "Shot not found."]
 			return
@@ -395,6 +635,10 @@ namespace eval ::crema::advisor {
 	}
 	proc reconsider_done {rec reason cb outcome payload} {
 		if {$outcome ne "ok"} { after 0 [list {*}$cb error $payload]; return }
+		set latest [::crema::store::get [dict get $rec id]]
+		if {![dict size $latest] || [::crema::store::skipped $latest]} {after 0 [list {*}$cb error [::crema::tr {Skipped for dial-in}]]; return}
+		set rec $latest
+		set payload [::crema::fit_bag_advice $payload [::crema::llm::ifdget $rec grinder_setting ""] [dict get $rec bean]]
 		dict set rec advice $payload
 		dict set rec rebuttal $reason
 		catch { ::crema::store::save $rec }
@@ -433,10 +677,7 @@ namespace eval ::crema::advisor {
 		set advice_bean [string trim [ifexists ::settings(bean_type) ""]]
 		update_advice_page
 		set rec [dict create \
-			bean [dict create name [string trim [ifexists ::settings(bean_type) ""]] \
-				roaster [string trim [ifexists ::settings(bean_brand) ""]] \
-				roast_date [ifexists ::settings(roast_date) ""] \
-				roast_level [ifexists ::settings(bean_roast_level) ""]] \
+			bean [dict replace [current_bag] roast_level [ifexists ::settings(bean_roast_level) ""]] \
 			grinder [dict create \
 				model [ifexists ::crema_settings(grinder_name) [ifexists ::settings(grinder_model) ""]] \
 				setting [ifexists ::settings(grinder_setting) ""]] \
@@ -483,10 +724,10 @@ namespace eval ::crema::advisor {
 		foreach id $ids {
 			incr i
 			set rec [::crema::store::get $id]
-			if {![dict size $rec]} { continue }
+			if {![dict size $rec] || [::crema::store::skipped $rec]} { continue }
 			if {[catch {
 				set adv [::crema::llm::get_advice $rec [previous_for $rec]]
-				dict set rec advice $adv
+				dict set rec advice [::crema::fit_bag_advice $adv [::crema::llm::ifdget $rec grinder_setting ""] [dict get $rec bean]]
 				::crema::store::save $rec
 				msg -INFO "crema: readvise ${i}/${n} id=$id -> [dict get $adv screen_summary]"
 			} e]} {
@@ -538,7 +779,7 @@ namespace eval ::crema::advisor {
 			return
 		}
 		set server_verified 1
-		ingest_advice $payload
+		set payload [ingest_advice $payload [::crema::llm::ifdget $rec grinder_setting ""] [dict get $rec bean]]
 		variable advice_bean
 		set advice_bean ""
 		catch { set advice_bean [string trim [dict get $rec bean name]] }
@@ -551,6 +792,7 @@ namespace eval ::crema::advisor {
 	}
 
 	proc send_shot_server {answers_list} {
+		variable server_dial [::crema::llm::ifdget $answers_list grinder_setting_now [ifexists ::settings(grinder_setting) ""]]
 		variable status
 		variable poll_attempts
 		if {[catch {
@@ -629,7 +871,8 @@ namespace eval ::crema::advisor {
 				set advice(error) [dict get $response error]
 				set action refresh
 			} elseif {$rstatus eq "done"} {
-				ingest_advice [dict get $response advice]
+				variable server_dial
+				ingest_advice [dict get $response advice] $server_dial
 				set status "done"
 				set action deliver
 				msg -INFO "crema: advice received: $advice(summary)"
@@ -647,9 +890,15 @@ namespace eval ::crema::advisor {
 	}
 
 	# Parse a server advice dict into the local advice array
-	proc ingest_advice {adv} {
+	proc ingest_advice {adv {base ""} {bean ""}} {
+		if {$base eq ""} {set base [ifexists ::settings(grinder_setting) ""]}
+		set raw $adv
+		if {$bean eq ""} {set bean [current_bag]}
+		set adv [::crema::fit_bag_advice $adv $base $bean]
 		variable advice
 		array unset advice
+		set advice(raw) $raw
+		set advice(grind_base) $base
 		set advice(summary)    [dict get $adv screen_summary]
 		set advice(diagnosis)  [dict get $adv diagnosis]
 		set advice(confidence) [dict get $adv confidence]
@@ -677,22 +926,237 @@ namespace eval ::crema::advisor {
 			set cp [dict get $adv profile created_profile]
 			if {[dict exists $cp steps]} { set advice(created_profile) $cp }
 		}
+		return $adv
 	}
 
 	# Apply a stored shot's advice dict directly (from the history detail page):
 	# load it into the advice array, then run the same appliers as the live
 	# screen (grind number, dose/yield/temp -> profile + DE1, profile create/switch).
-	proc apply_stored_advice {adv} {
-		ingest_advice $adv
+	proc apply_stored_advice {adv {base ""}} {
+		ingest_advice $adv $base
 		apply_advice
+	}
+
+	# Older records can recover the original profile from de1app's own history.
+	# The server keeps the DE1 start clock. Older local records have a finish
+	# clock instead, so corroborate the candidate using both captured curves.
+	proc archived_setup {rec} {
+		set times {}
+		if {[dict exists $rec clock] && [string is integer -strict [dict get $rec clock]]} {
+			lappend times [dict get $rec clock]
+		} elseif {[dict exists $rec id] && [dict exists $rec duration_s] && [string is double -strict [dict get $rec duration_s]]} {
+			set start [expr {round([dict get $rec id] - [dict get $rec duration_s])}]
+			for {set t [expr {$start-4}]} {$t <= $start+4} {incr t} { lappend times $t }
+		}
+		foreach t $times {
+			set path [file join [homedir] history "[clock format $t -format %Y%m%dT%H%M%S].shot"]
+			if {![file exists $path] || [catch {set native [read_saved_dict $path]}]} continue
+			if {![dict exists $native settings] || [dict get $native clock] != $t} continue
+			set source [dict get $native settings]
+			if {![dict exists $source bean_type] || [string trim [dict get $source bean_type]] ne [dict get $rec bean name]} continue
+			if {![dict exists $rec clock]} {
+				if {[llength [dict get $rec elapsed]] < 4 || [dict get $rec elapsed] ne [dict get $native espresso_elapsed] ||
+					[dict get $rec pressure] ne [dict get $native espresso_pressure]} continue
+			}
+			dict set rec brewed_profile $source
+			dict set rec dose_g [dict get $source grinder_dose_weight]
+			return $rec
+		}
+		error [::crema::tr "The original brew profile is unavailable for this shot."]
+	}
+
+	proc select_replay_bean {rec grind} {
+		::crema::pages::crema_beans::ensure_lib
+		set bean [dict get $rec bean]
+		set slot {}
+		foreach {source field setting} {name name bean_type roaster roaster bean_brand roast_date roast roast_date roast_level level bean_roast_level} {
+			set value [::crema::pages::crema_beans::ifdict $bean $source ""]
+			if {$value eq "null"} { set value "" }
+			dict set slot $field $value
+			set ::settings($setting) $value
+		}
+		dict set slot bag_id [::crema::pages::crema_beans::ifdict $bean bag_id ""]
+		set idx 0
+		foreach b $::crema_settings(beans) {
+			set matches 1
+			foreach key {name roaster roast bag_id} {
+				if {[::crema::pages::crema_beans::ifdict $b $key ""] ne [dict get $slot $key]} {set matches 0; break}
+			}
+			if {$matches} break
+			incr idx
+		}
+		set slot [dict merge [lindex $::crema_settings(beans) $idx] $slot]
+		if {[dict get $slot bag_id] eq ""} { dict unset slot bag_id }
+		dict set slot dose [dict get $rec dose_g]
+		dict set slot grind $grind
+		lset ::crema_settings(beans) $idx $slot
+		set ::crema_settings(bean_sel) $idx
+	}
+
+	# Make a separate copy so reloading this revision cannot overwrite a profile
+	# of the same title. Repeated restores reuse an identical copy.
+	proc replay_profile_file {id profile} {
+		if {![string is integer -strict $id]} { error "Invalid shot ID" }
+		set base "crema_shot_$id"
+		set filename $base
+		for {set i 1} {1} {incr i} {
+			set path [file join [homedir] profiles "$filename.tcl"]
+			if {![file exists $path]} break
+			if {[list {*}[read_saved_dict $path]] eq [list {*}$profile]} { return $filename }
+			set filename "${base}_$i"
+		}
+		set tmp [file tempfile path_tmp [file join [homedir] profiles .crema-shot]]
+		try {
+			fconfigure $tmp -encoding utf-8
+			puts $tmp $profile
+			close $tmp
+			file rename $path_tmp $path
+		} finally {
+			catch {close $tmp}
+			catch {file delete $path_tmp}
+		}
+		return $filename
+	}
+
+	proc replay_setup {rec} {
+		set rec [::crema::history::brew_record $rec]
+		if {![dict exists $rec brewed_profile]} { set rec [archived_setup $rec] }
+		set source [dict get $rec brewed_profile]
+		set profile {}
+		foreach key [profile_vars] {
+			if {[dict exists $source $key]} { dict set profile $key [dict get $source $key] }
+		}
+		set type [::profile::fix_profile_type [dict get $profile settings_profile_type]]
+		if {$type ni {settings_2a settings_2b settings_2c} || [dict get $profile profile_title] eq "" ||
+			($type eq "settings_2c" && ![llength [dict get $profile advanced_shot]])} {
+			error [::crema::tr "The original brew profile is unavailable for this shot."]
+		}
+		set title [dict get $profile profile_title]
+		set grind [dict get $rec grinder setting]
+		if {$grind eq "null"} {set grind ""}
+		set dose [dict get $rec dose_g]
+		dict set profile settings_profile_type $type
+		dict set profile profile_grinder_dose_weight $dose
+		dict set profile profile_grinder_setting $grind
+		dict set profile read_only 0
+		dict set profile read_only_backup {}
+		return [dict create bean [dict get $rec bean] grinder [dict get $rec grinder] dose_g $dose brewed_profile $profile]
+	}
+
+	proc daily_recipe {bean} {
+		set key [::crema::lock_key $bean]
+		if {[info exists ::crema_settings(daily_recipes)] && [dict exists $::crema_settings(daily_recipes) $key]} {
+			return [dict get $::crema_settings(daily_recipes) $key]
+		}
+		return {}
+	}
+
+	proc save_daily {bean recipe} {
+		set key [::crema::lock_key $bean]
+		set old [ifexists ::crema_settings(daily_recipes) {}]
+		set next $old
+		if {$recipe eq ""} {dict unset next $key} else {dict set next $key $recipe}
+		set ::crema_settings(daily_recipes) $next
+		::crema::save_settings
+		if {[catch {dict get [read_saved_dict [::crema::settings_filename]] daily_recipes} saved] || $saved ne $next} {
+			set ::crema_settings(daily_recipes) $old
+			error [::crema::tr {Could not save. Try again.}]
+		}
+	}
+
+	proc daily_choice {id payload} {
+		set setup [replay_setup $payload]
+		if {[::crema::history::bag_key [dict get $setup bean]] eq ""} {error [::crema::tr {Select a bag first.}]}
+		set source [expr {[standalone] ? "local" : $::crema_settings(server_url)}]
+		if {[dict exists $payload answers crema_local_id]} {set source local; set id [dict get $payload answers crema_local_id]}
+		return [dict create id $id source $source setup $setup]
+	}
+
+	proc replay_shot {id rec {destination {}} {daily 0}} {
+		if {[::de1::state::current_state] in {Espresso Steam HotWater HotWaterRinse}} { error [::crema::tr "Wait until the machine is idle."] }
+		set rec [replay_setup $rec]
+		set profile [dict get $rec brewed_profile]
+		set title [dict get $profile profile_title]
+		set type [dict get $profile settings_profile_type]
+		set dose [dict get $rec dose_g]
+		set grind [dict get $profile profile_grinder_setting]
+		set filename [replay_profile_file $id $profile]
+		set old_settings [array get ::settings]
+		set old_prefs [array get ::crema_settings]
+		try {
+			if {$daily} {
+				if {[::crema::lock_key [current_bag]] ne [::crema::lock_key [dict get $rec bean]]} {error [::crema::tr {Select the bag again.}]}
+			} elseif {$destination eq ""} {
+				select_replay_bean $rec $grind
+			} elseif {$destination ne [::crema::pages::crema_beans::selected_bag_key]} {
+				error [::crema::tr "Select the new bag again."]
+			}
+			array set ::settings $profile
+			foreach k {profile original_profile_title profile_to_save} {set ::settings($k) $title}
+			set ::settings(profile_filename) $filename
+			set ::settings(advanced_shot_tcl) ""
+			set ::current_step_number 0
+			set ::settings(grinder_dose_weight) $dose
+			set ::settings(grinder_setting) $grind
+			set ::crema_settings(last_grind) $grind
+			if {$daily} {persist_bean_dialin}
+			if {$destination ne ""} {
+				persist_bean_dialin
+				set slot [lindex $::crema_settings(beans) $::crema_settings(bean_sel)]
+				dict set slot start_choice $id
+				dict set slot dialin_filename $filename
+				dict set slot dose $dose
+				lset ::crema_settings(beans) $::crema_settings(bean_sel) $slot
+			}
+			::profile::sync_from_legacy
+			::crema::save_settings
+			::save_settings
+			set active [read_saved_dict [::settings_filename]]
+			dict for {k v} $profile { check_saved_value $k $v [dict get $active $k] }
+			foreach {k v} [list profile_filename $filename grinder_setting $grind grinder_dose_weight $dose] {
+				check_saved_value $k $v [dict get $active $k]
+			}
+			set prefs [read_saved_dict [::crema::settings_filename]]
+			check_saved_value last_grind $grind [dict get $prefs last_grind]
+			if {$destination ne ""} {
+				set slot [lindex [dict get $prefs beans] [dict get $prefs bean_sel]]
+				lassign $destination mode name roaster date bag
+				foreach {k v} [list name $name roaster $roaster roast $date start_choice $id] {
+					check_saved_value $k $v [dict get $slot $k]
+				}
+				check_saved_value bag_id $bag [::crema::pages::crema_beans::ifdict $slot bag_id ""]
+			}
+			send_de1_settings_soon
+		} on error {msg opts} {
+			array set ::settings $old_settings
+			array set ::crema_settings $old_prefs
+			catch {::profile::sync_from_legacy}
+			catch {::crema::save_settings}
+			catch {::save_settings}
+			return -options $opts $msg
+		}
+		catch {update_onscreen_variables}
+		set summary_profile $profile
+		if {$type ne "settings_2c"} {
+			set convert [expr {$type eq "settings_2a" ? "pressure_to_advanced_list" : "flow_to_advanced_list"}]
+			set summary_profile [::profile::$convert]
+			dict set summary_profile settings_profile_type settings_2c
+		}
+		set yield_key [expr {$type eq "settings_2c" ? "final_desired_shot_weight_advanced" : "final_desired_shot_weight"}]
+		set dial [grinder_instruction $grind]
+		if {$grind ne "" && [dict exists $rec grinder model] && [dict get $rec grinder model] ni {"" null {unknown grinder}}} {
+			append dial " · [dict get $rec grinder model]"
+		}
+		return [list $dial "[profile_summary $summary_profile]\n[::crema::tr Dose] $dose g  ·  [::crema::tr {Target yield}] [dict get $active $yield_key] g  ·  [dict get $active espresso_temperature] °C"]
 	}
 
 	# Both Apply buttons must save the profile and the bean with the same dial.
 	proc apply_advice {} {
 		variable advice
 		::crema::pages::crema_beans::ensure_lib
-		set gt $advice(grind_target)
-		if {$gt ne "" && (![string is double -strict $gt] || !($gt > 0 && $gt <= 100))} {
+		set locks [::crema::bag_locks [current_bag]]
+		set gt [::crema::llm::ifdget $locks grind $advice(grind_target)]
+		if {![dict exists $locks grind] && $gt ne "" && (![string is double -strict $gt] || !($gt > 0 && $gt <= 100))} {
 			error "Invalid recommended grind '$gt'"
 		}
 
@@ -708,9 +1172,123 @@ namespace eval ::crema::advisor {
 			set ::crema_settings(last_grind) $gt
 		}
 		apply_recipe
-		save_bean_profile
+		if {[dict exists $locks dose_g]} {set ::settings(grinder_dose_weight) [dict get $locks dose_g]}
+		set steps {}
+		if {$::settings(settings_profile_type) in {settings_2c settings_2c2}} { set steps $::settings(advanced_shot) }
+		set wanted_grind $::settings(grinder_setting)
+		set title [ai_profile_title]
+		set filename [save_bean_profile]
 		persist_bean_dialin
 		::crema::save_settings
+		return [verify_saved_dialin $filename $title $wanted_grind $steps $locks]
+	}
+
+	# These files are Tcl dictionaries, not scripts. Reading them must never reload
+	# or execute the profile, which would change the live recipe we are checking.
+	proc read_saved_dict {path} {
+		set f [open $path r]
+		fconfigure $f -encoding utf-8
+		set contents [read $f]
+		close $f
+		if {![dict size $contents]} { error "Empty settings file: [file tail $path]" }
+		return $contents
+	}
+
+	proc profile_steps {profile} {
+		if {[dict get $profile settings_profile_type] ni {settings_2c settings_2c2}} { return {} }
+		return [dict get $profile advanced_shot]
+	}
+
+	proc step_ceiling {step} {
+		if {[dict get $step pump] eq "flow" && [dict exists $step max_flow_or_pressure]} {
+			set n [dict get $step max_flow_or_pressure]
+			if {[string is double -strict $n] && $n > 0} { return $n }
+		}
+		return ""
+	}
+
+	proc ceiling_text {limit} {
+		if {$limit eq ""} { return [::crema::tr "No pressure ceiling"] }
+		return "$limit bar [::crema::tr max]"
+	}
+
+	proc profile_summary {profile} {
+		set pours {}
+		set other_limits {}
+		foreach step [profile_steps $profile] {
+			set name [dict get $step name]
+			set limit [step_ceiling $step]
+			if {[regexp -nocase {\mpour(ing)?\M} $name]} {
+				lappend pours "$name · [ceiling_text $limit]"
+			} elseif {$limit ne ""} {
+				lappend other_limits "$name · [ceiling_text $limit]"
+			}
+		}
+		if {![llength $pours]} { set pours [linsert $other_limits 0 [::crema::tr "No named Pour step"]] }
+		return [join [list "[::crema::tr Profile] · [dict get $profile profile_title]" {*}$pours] "  ·  "]
+	}
+
+	proc grinder_instruction {grinder} {
+		if {$grinder eq ""} {return [::crema::tr "Grinder setting not saved"]}
+		return "[::crema::tr {Set grinder to}] $grinder"
+	}
+
+	proc applied_summary {profile grinder} {
+		return "[profile_summary $profile]  ·  [grinder_instruction $grinder]"
+	}
+
+	proc check_saved_value {label expected actual} {
+		if {$expected eq $actual} { return }
+		error "$label · [::crema::tr Expected] $expected · [::crema::tr {Read back}] $actual"
+	}
+
+	proc verify_saved_dialin {filename title grind wanted_steps {locks {}}} {
+		set active [read_saved_dict [::settings_filename]]
+		check_saved_value [::crema::tr Profile] $filename [dict get $active profile_filename]
+		set profile [read_saved_dict [file join [homedir] profiles "${filename}.tcl"]]
+		set actual_grind [dict get $active grinder_setting]
+		set summary [applied_summary $profile $actual_grind]
+		if {[catch {
+			foreach source [list $active $profile] {
+				check_saved_value [::crema::tr Profile] $title [dict get $source profile_title]
+				# Classic profiles store the curve as scalar settings, including when a
+				# previous revision has the same bean-specific filename and title.
+				foreach key {settings_profile_type espresso_temperature final_desired_shot_weight final_desired_shot_weight_advanced
+					espresso_pressure espresso_hold_time espresso_decline_time pressure_end preinfusion_time
+					flow_profile_preinfusion flow_profile_preinfusion_time flow_profile_hold flow_profile_hold_time
+					flow_profile_decline flow_profile_decline_time maximum_pressure maximum_flow} {
+					if {[info exists ::settings($key)]} {
+						check_saved_value $key $::settings($key) [dict get $source $key]
+					}
+				}
+				set saved_steps [profile_steps $source]
+				if {$saved_steps ne $wanted_steps} {
+					foreach expected $wanted_steps saved $saved_steps {
+						if {$expected eq "" || $saved eq ""} { break }
+						check_saved_value [dict get $expected name] [ceiling_text [step_ceiling $expected]] [ceiling_text [step_ceiling $saved]]
+					}
+					error [::crema::tr "Saved profile steps differ"]
+				}
+			}
+			check_saved_value [::crema::tr "Grind setting"] $grind $actual_grind
+			check_saved_value [::crema::tr "Grind setting"] $grind [dict get $profile profile_grinder_setting]
+			if {[dict size $locks]} {append summary "  ·  [::crema::tr {Fixed for this bag}] · [::crema::fixed_settings $locks]"}
+			if {[dict exists $locks dose_g]} {
+				foreach {source key} [list $active grinder_dose_weight $profile profile_grinder_dose_weight] {
+					check_saved_value [::crema::tr Dose] [dict get $locks dose_g] [dict get $source $key]
+				}
+			}
+			set bean [current_bean]
+			if {$bean ne ""} {
+				set prefs [read_saved_dict [::crema::settings_filename]]
+				set b [lindex [dict get $prefs beans] [dict get $prefs bean_sel]]
+				check_saved_value [::crema::tr Bean] $bean [string trim [dict get $b name]]
+				check_saved_value [::crema::tr Profile] $title [dict get $b dialin_profile]
+				check_saved_value [::crema::tr "Grind setting"] $grind [dict get $b dialin_grind]
+				if {[dict exists $locks dose_g]} {check_saved_value [::crema::tr Dose] [dict get $locks dose_g] [dict get $b dialin_dose]}
+			}
+		} reason]} { error "$reason. $summary" }
+		return $summary
 	}
 
 	# After an app restart the advisor memory is empty but the last shot's
@@ -732,6 +1310,15 @@ namespace eval ::crema::advisor {
 	# bean) - lets the empty advice state show the right message
 	variable advice_has_shots 0
 
+	proc current_bag {} {
+		set bag [dict create name [current_bean] roaster [ifexists ::settings(bean_brand) ""] roast_date [ifexists ::settings(roast_date) ""]]
+		if {[info exists ::crema_settings(beans)] && [info exists ::crema_settings(bean_sel)]} {
+			set slot [lindex $::crema_settings(beans) $::crema_settings(bean_sel)]
+			if {[dict exists $slot bag_id]} {dict set bag bag_id [dict get $slot bag_id]}
+		}
+		return $bag
+	}
+
 	proc current_bean {} { return [string trim [ifexists ::settings(bean_type) ""]] }
 
 	# Standalone: pull the CURRENT BEAN's most recent stored shot and show its
@@ -752,13 +1339,13 @@ namespace eval ::crema::advisor {
 			# scan the recent shots (not just the newest) for the latest one that
 			# actually HAS advice - the newest shot may be a "Save only" / failed
 			# one with no advice, but older shots for this bean still have it
-			set recent [::crema::store::recent 8 $bean]
+			set recent [::crema::store::recent 8 $bean "" [current_bag] {} 1]
 			set nshots [llength $recent]
 			foreach rec $recent {
 				set adv "null"
 				catch { set adv [dict get $rec advice] }
 				if {$adv ne "null" && [dict exists $adv screen_summary]} {
-					ingest_advice $adv
+					ingest_advice $adv [::crema::llm::ifdget $rec grinder_setting ""]
 					set advice_bean $bean
 					set status "done"
 					set advice_seen 1
@@ -794,10 +1381,12 @@ namespace eval ::crema::advisor {
 		if {[string match "AI *" $pf] && $pf ne [ai_profile_title]} { set pf "" }
 		dict set b dialin_saved_at [clock seconds]
 		dict set b dialin_profile $pf
+		dict set b dialin_filename [ifexists ::settings(profile_filename) ""]
 		dict set b grind $::settings(grinder_setting)
 		dict set b dialin_grind $::settings(grinder_setting)
 		dict set b dialin_dose [ifexists ::settings(grinder_dose_weight) ""]
-		dict set b dialin_yield [ifexists ::settings(final_desired_shot_weight) ""]
+		set yield_key [expr {$::settings(settings_profile_type) in {settings_2c settings_2c2} ? "final_desired_shot_weight_advanced" : "final_desired_shot_weight"}]
+		dict set b dialin_yield [ifexists ::settings($yield_key) ""]
 		lset ::crema_settings(beans) $idx $b
 	}
 
@@ -809,8 +1398,9 @@ namespace eval ::crema::advisor {
 		if {$pt eq "" || $pt eq "Saved" || ([string match "AI *" $pt] && $pt ne [ai_profile_title])} {
 			return 0
 		}
-		if {$pt ne [ifexists ::settings(profile_title) ""]} {
-			set fn [resolve_profile_file $pt]
+		set fn [::crema::pages::crema_beans::ifdict $b dialin_filename ""]
+		if {$pt ne [ifexists ::settings(profile_title) ""] || ($fn ne "" && $fn ne [ifexists ::settings(profile_filename) ""])} {
+			if {$fn eq "" || ![file exists [file join [homedir] profiles "$fn.tcl"]]} { set fn [resolve_profile_file $pt] }
 			if {$fn eq "" || [select_profile $fn] eq "-1"} { return 0 }
 		}
 		if {$do_grind} {
@@ -847,7 +1437,7 @@ namespace eval ::crema::advisor {
 		set bean [string trim $bean]
 		if {$bean eq ""} { hydrate_local; return }
 		set recent {}
-		catch { set recent [::crema::store::recent 1 $bean] }
+		catch { set recent [::crema::store::recent 1 $bean "" [current_bag] {} 1] }
 		# A recipe applied after the most recent shot is the next shot's recipe.
 		# Older library entries have no timestamp and still use shot history.
 		set applied 0
@@ -924,9 +1514,16 @@ namespace eval ::crema::advisor {
 			::http::cleanup $token
 			set shots [dict get [::json::json2dict $body] shots]
 			if {[llength $shots]} {
-				set adv [dict get [lindex $shots 0] advice]
+				set shot [lindex $shots 0]
+				if {[::crema::store::skipped [dict get $shot payload]]} {hydrate_local; return}
+				set rec [::crema::history::brew_record [dict get $shot payload]]
+				if {![dict exists $rec bean] || [::crema::history::bag_key [dict get $rec bean]] ne [::crema::history::bag_key [current_bag]]} {
+					hydrate_local
+					return
+				}
+				set adv [dict get $shot advice]
 				if {$adv ne "null" && [dict exists $adv screen_summary]} {
-					ingest_advice $adv
+					ingest_advice $adv [::crema::llm::ifdget $rec grinder_setting ""]
 					set status "done"
 					set advice_seen 1
 					set got 1
@@ -1259,8 +1856,9 @@ namespace eval ::crema::advisor {
 		if {$src ne "" && $src ne $ai_title && ![string match "AI *" $src]} {
 			set ::settings(profile_notes) "Based on $src"
 		}
-		save_ai_profile $ai_title
+		set filename [save_ai_profile $ai_title]
 		msg -INFO "crema: saved bean profile '$ai_title' (from '$src')"
+		return $filename
 	}
 
 	# Resolve an AI-supplied profile TITLE to an actual profile file basename
@@ -1294,6 +1892,7 @@ namespace eval ::crema::advisor {
 # navigated into Settings/Beans/Profiles in the ~800ms after the shot ended,
 # don't yank them off it - just surface the "Rate your shot" chip on home.
 proc ::crema::advisor::offer_questionnaire {} {
+	if {![has_pending]} return
 	set cur ""
 	catch { set cur [dui page current] }
 	if {[regexp {^(settings_|iconik_settings|crema_beans|crema_dashboard|crema_reconsider|crema_setup|crema_advice|crema_qa)} $cur]} {
@@ -1310,6 +1909,11 @@ proc ::crema::advisor::offer_questionnaire {} {
 # drip-settle window has long passed.
 
 proc ::crema::after_shot_hook {event_dict} {
+	variable brewing_setup
+	if {[dict get $event_dict this_state] eq "Espresso"} {
+		set brewing_setup [::crema::store::capture_setup]
+		return
+	}
 	if {[dict get $event_dict previous_state] ne "Espresso"} { return }
 	if {[dict get $event_dict this_state] ne "Idle"} { return }
 	# the core's legacy shot writer does `range 0 end` on every espresso_*
@@ -1330,7 +1934,17 @@ proc ::crema::after_shot_hook {event_dict} {
 	# Freeze the shot NOW so later steam/water can't change its curves, then
 	# offer the questionnaire. If auto_qa is off, or the user steams instead,
 	# the snapshot waits and home shows a "Rate your shot" prompt (bug #4).
-	::crema::advisor::capture_shot
+	::crema::advisor::capture_shot [ifexists brewing_setup {}]
+	unset -nocomplain brewing_setup
+	set rec $::crema::advisor::pending_record
+	if {[dict exists $rec bean] && [::crema::advisor::daily_recipe [dict get $rec bean]] ne ""} {
+		if {![catch {::crema::advisor::log_daily [list grinder_setting_now [dict get $rec grinder setting]]} err]} {
+			::crema::advisor::clear_pending
+			catch {::crema::pages::crema_home::refresh_pending}
+			return
+		}
+		msg -ERROR "crema: daily shot could not be archived: $err"
+	}
 	if {$::crema_settings(auto_qa)} {
 		after 800 { catch { ::crema::advisor::offer_questionnaire } }
 	} else {
